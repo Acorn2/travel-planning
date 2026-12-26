@@ -2,22 +2,21 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import importlib.util
 import json
 from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import urlparse
 
-EXECUTION_SPEC = importlib.util.spec_from_file_location("execution_log", Path(__file__).with_name("execution_log.py"))
-assert EXECUTION_SPEC and EXECUTION_SPEC.loader
-execution_log = importlib.util.module_from_spec(EXECUTION_SPEC)
-EXECUTION_SPEC.loader.exec_module(execution_log)
+import sys
 
-SEARCH_SPEC = importlib.util.spec_from_file_location("xhs_search_contract", Path(__file__).with_name("xhs_search_contract.py"))
-assert SEARCH_SPEC and SEARCH_SPEC.loader
-xhs_search_contract = importlib.util.module_from_spec(SEARCH_SPEC)
-SEARCH_SPEC.loader.exec_module(xhs_search_contract)
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import execution_log
+
+import xhs_search_contract
+from lib.xhs_selection import merchant_names
 
 TEXT_CONTENT_VERSION = 1
 MAX_PACKET_BYTES = 24000
@@ -86,7 +85,8 @@ def content_review_issues(review: dict[str, Any]) -> list[str]:
             or any(type(image.get("image_index")) is not int for image in images)):
         return [*issues, "逐图审查必须是带原始图片序号的对象数组"]
     indices = [image["image_index"] for image in images]
-    if len(set(indices)) != len(indices) or set(indices) != set(range(1, manifest["image_count"] + 1)):
+    if len(set(indices)) != len(indices) or (set(indices) - set(range(1, manifest["image_count"] + 1)) or
+            review.get("receipt_version") != 3 and set(indices) != set(range(1, manifest["image_count"] + 1))):
         issues.append("图片尚未逐图审查：每张须有看图结论、不相关理由或真实读取失败原因")
     for image in images:
         if (not isinstance(image.get("status"), str) or image["status"] not in {"reviewed", "not_needed", "unavailable"}
@@ -124,6 +124,9 @@ def store_capture(root: Path, payload: dict[str, Any], task_id: str | None = Non
         "review_status": "pending",
         "capture_purpose": payload.get("capture_purpose", "research"),
     }
+    note = payload["note"]
+    names = merchant_names(str(note.get("title") or "") + "\n" + str(note.get("description") or ""))
+    record["selection_merchants"] = names if len(names) == 1 else []
     if record["capture_purpose"] == "diagnostic":
         if not str(payload.get("diagnostic_reason") or "").strip():
             raise ValueError("诊断抓取必须记录具体原因")
@@ -167,13 +170,111 @@ def latest_captures(root: Path) -> dict[str, dict[str, Any]]:
     return latest
 
 
-def load_reviews(root: Path, decisions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def version_three(root):
+    return (execution_log.read_json(root / "manifest.json") or {}).get("xhs_comment_research_version") == 3
+
+
+def receipt_path(root, note_id):
+    if not isinstance(note_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", note_id):
+        raise ValueError("无效的笔记 ID")
+    return root / "state/execution/xhs-read-receipts" / (note_id + ".json")
+
+
+def record_read(root, packet, images=None):
+    if not version_three(root) or not packet.get("capture_id") or not packet.get("content_manifest"):
+        return
+    path = receipt_path(root, packet["note_id"])
+    with execution_log.query_lock(path.with_suffix(".lock")):
+        receipt = execution_log.read_json(path) or {}
+        if receipt.get("capture_id") != packet["capture_id"]:
+            receipt = {"capture_id": packet["capture_id"], "body_digest": packet["content_manifest"]["body_digest"],
+                       "body_ranges": [], "comment_ranges": {}, "thread_ids": [], "images": {}}
+        if images is not None:
+            for item in images:
+                receipt["images"][str(item["image_index"])] = item["status"]
+        else:
+            body = packet["body_reading"]
+            def add_range(ranges, start, length):
+                pair = [start, start + length]
+                if length and pair not in ranges:
+                    ranges.append(pair)
+            add_range(receipt["body_ranges"], body["offset"], body["returned_characters"])
+            for thread in packet["review_threads"]:
+                if thread["thread_id"] not in receipt["thread_ids"]:
+                    receipt["thread_ids"].append(thread["thread_id"])
+                for member in thread["comments"]:
+                    ranges = receipt["comment_ranges"].setdefault(member["comment_id"], [])
+                    add_range(ranges, member["content_reading"]["offset"], len(member.get("content") or ""))
+        execution_log.write_json(path, receipt)
+
+
+def apply_receipt(root, value, decision):
+    receipt = execution_log.read_json(receipt_path(root, value["note_id"])) or {}
+    if receipt.get("capture_id") != value["capture_id"]:
+        return
+    manifest = value.get("content_manifest") or {}
+    images = decision.get("image_notes", [])
+    if not isinstance(images, list) or any(not isinstance(i, dict) for i in images):
+        raise ValueError("image_notes 必须是逐图结论数组")
+    for image in images:
+        if image.get("status") == "reviewed" and receipt["images"].get(str(image.get("image_index"))) != "ready_for_reading":
+            raise ValueError("逐图结论缺少对应的图片导出回执")
+    value["receipt_version"] = 3
+    value["reviewed_thread_ids"] = receipt["thread_ids"]
+    value["content_review"] = {"body_digest": receipt["body_digest"], "body_ranges": receipt["body_ranges"],
+        "comment_ranges": receipt["comment_ranges"], "image_manifest_digest": manifest.get("image_manifest_digest"),
+        "images": images, "reason": decision.get("reason")}
+
+
+def upsert_decisions(root, entries):
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("审查输入必须为单篇或非空对象数组")
+    path = root / "state/xhs-reviews.json"
+    with execution_log.query_lock(path.with_suffix(".lock")):
+        stored = {r["note_id"]: r for r in execution_log.read_json(path) or []}
+        captures = latest_captures(root)
+        seen = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or execution_log.unsafe_payload(entry):
+                raise ValueError("无效的审查对象或含敏感资料")
+            note_id = entry.get("note_id")
+            receipt_path(root, note_id)
+            if note_id in seen:
+                raise ValueError("一批审查中不能重复提交同一笔记")
+            seen.add(note_id)
+            if not isinstance(entry.get("checked_at"), str):
+                raise ValueError("审查缺少实际观察时间")
+            execution_log.parse_stamp(entry.get("checked_at", ""))
+            if not nonempty_text(entry.get("reason")) or not isinstance(entry.get("insight_decisions"), list):
+                raise ValueError("审查须提供 reason 和 insight_decisions 数组")
+            capture = captures.get(note_id)
+            if entry.get("review_status") == "reviewed":
+                if not capture or (entry.get("capture_id"), entry["checked_at"]) != (capture.get("capture_id"), capture["checked_at"]):
+                    raise ValueError("审查与实际观察不匹配")
+            elif entry.get("review_status") != "unavailable" or capture:
+                raise ValueError("不可用记录只能描述未取得的观察")
+            else:
+                entry = {**entry, "source_url": "https://www.xiaohongshu.com/explore/" + note_id}
+            stored[note_id] = entry
+        for review in load_reviews(root, list(stored.values()), include_saved=False):
+            if review["note_id"] in seen:
+                problems = review_issues(review)
+                if problems:
+                    raise ValueError(f"{review['note_id']}：" + "；".join(problems))
+        execution_log.write_json(path, list(stored.values()))
+    return {"status": "saved", "count": len(entries)}
+
+
+def load_reviews(root: Path, decisions: list[dict[str, Any]], *, include_saved: bool = True) -> list[dict[str, Any]]:
     """Keep excerpts private; final JSON carries observed counts and semantic decisions."""
     if not isinstance(decisions, list) or any(not isinstance(item, dict) or not item.get("note_id") for item in decisions):
         raise ValueError("xhs_comment_reviews 必须是带 note_id 的对象数组")
     if len({str(item["note_id"]) for item in decisions}) != len(decisions):
         raise ValueError("同一笔记的评论语义审查不能重复")
     supplied = {str(item.get("note_id")): item for item in decisions if isinstance(item, dict)}
+    if include_saved:
+        supplied.update({r["note_id"]: r for r in execution_log.read_json(root / "state/xhs-reviews.json") or []})
+    v3 = version_three(root)
     result = []
     for note_id, record in latest_captures(root).items():
         value = {key: deepcopy(record[key]) for key in
@@ -187,8 +288,12 @@ def load_reviews(root: Path, decisions: list[dict[str, Any]]) -> list[dict[str, 
         if (decision.get("checked_at") == record["checked_at"]
                 and (not record.get("capture_id") or decision.get("capture_id") == record["capture_id"])):
             for key in ("review_status", "reason", "insight_decisions", "reviewed_thread_ids", "content_review"):
+                if v3 and key in {"reviewed_thread_ids", "content_review"}:
+                    continue
                 if key in decision:
                     value[key] = deepcopy(decision[key])
+            if v3 and record.get("capture_id") and decision.get("review_status") == "reviewed":
+                apply_receipt(root, value, decision)
         if record.get("capture_id"):
             insights = value.get("insight_decisions") or []
             if not isinstance(insights, list) or any(not isinstance(i, dict) for i in insights):
@@ -198,8 +303,12 @@ def load_reviews(root: Path, decisions: list[dict[str, Any]]) -> list[dict[str, 
         result.append(value)
     if any(item.get("review_status") != "unavailable" for item in supplied.values()):
         raise ValueError("评论审查缺少对应抓取证据，请先带 --workspace 读取 xhs-detail；不得手填抓取数量")
-    result.extend({key: deepcopy(item[key]) for key in ("note_id", "source_url", "checked_at", "review_status", "reason")
-                   if key in item} for item in supplied.values())
+    for item in supplied.values():
+        failure = {key: deepcopy(item[key]) for key in ("note_id", "source_url", "checked_at", "review_status", "reason") if key in item}
+        if v3 and not failure.get("source_url"):
+            receipt_path(root, item["note_id"])
+            failure["source_url"] = "https://www.xiaohongshu.com/explore/" + item["note_id"]
+        result.append(failure)
     return result
 
 
@@ -253,12 +362,14 @@ def workspace_issues(data: dict[str, Any], root: Path | None) -> list[str]:
         plan = current_plan(root, data)
     except ValueError as error:
         return [str(error)]
-    decisions = ((plan.get("planning") or {}).get("xhs_comment_reviews") or []) if plan is not None else None
+    decisions = ((plan.get("planning") or {}).get("xhs_comment_reviews") or []) if plan is not None else ([] if version_three(root) else None)
     try:
         current = {r["note_id"]: r for r in load_reviews(root, decisions)} if decisions is not None else None
     except ValueError as error:
         return [f"实际装配计划的评论审查记录无效：{error}"]
     issues = []
+    if version_three(root) and (data.get("planning") or {}).get("xhs_comment_research_version") != 3:
+        issues.append("工作区需要 v3 审查，请重新装配")
     stale = set()
     for note_id, capture in latest_captures(root).items():
         if capture.get("capture_purpose") == "diagnostic":
@@ -430,7 +541,7 @@ def validate_page_evidence(source: Path, html: str) -> None:
     if data is None:
         if "output_path" in provenance:
             raise ValueError("实际装配输出已不可读取，不能核对评论研究版本；请重新装配")
-        if (execution_log.read_json(root / "manifest.json") or {}).get("xhs_comment_research_version") == 2:
+        if (execution_log.read_json(root / "manifest.json") or {}).get("xhs_comment_research_version") in {2, 3}:
             raise ValueError("缺少当前行程 JSON，不能核对评论研究版本")
         return
     if not isinstance(data, dict):
@@ -450,7 +561,7 @@ def validate_page_evidence(source: Path, html: str) -> None:
     issues = workspace_issues(data, root)
     if issues:
         raise ValueError("；".join(issues))
-    if (data.get("planning") or {}).get("xhs_comment_research_version") == 2:
+    if (data.get("planning") or {}).get("xhs_comment_research_version") in {2, 3}:
         marker = re.search(r'<meta name="xhs-review-digest" content="([a-f0-9]{64})">', html)
         if marker is None or marker.group(1) != review_digest(data):
             raise ValueError("HTML 的评论审查版本已过期或缺失，请重新审查并渲染后交付")
@@ -510,15 +621,17 @@ def thread_page(threads: list[dict[str, Any]], start: tuple[int, int, int], limi
 
 
 def review_packet(root: Path, note_id: str | None = None, offset: int = 0, limit: int = 5, *,
-                  body_offset: int = 0, body_limit: int = 4000, cursor: str | None = None) -> dict[str, Any]:
+                  body_offset: int = 0, body_limit: int = 4000, cursor: str | None = None, max_bytes: int = MAX_PACKET_BYTES,
+                  progress: dict[str, Any] | None = None) -> dict[str, Any]:
     """Read an exact local observation, including expired cache; never silently refetch."""
     if type(body_offset) is not int or body_offset < 0 or type(body_limit) is not int or not 1 <= body_limit <= 12000:
         raise ValueError("正文偏移必须为非负整数，每页正文须为1至12000字符")
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 10:
         raise ValueError("评论线程偏移必须非负，每批1至10串")
-    plan = current_plan(root) or {}
-    reviews = load_reviews(root, (plan.get("planning") or {}).get("xhs_comment_reviews") or [])
-    progress = review_progress(reviews)
+    if progress is None:
+        plan = current_plan(root) or {}
+        reviews = load_reviews(root, (plan.get("planning") or {}).get("xhs_comment_reviews") or [])
+        progress = review_progress(reviews)
     pending_ids = progress["pending_note_ids"]
     unavailable = progress["unavailable_notes"]
     if (not note_id and not pending_ids) or any(r["note_id"] == note_id for r in unavailable):
@@ -591,7 +704,7 @@ def review_packet(root: Path, note_id: str | None = None, offset: int = 0, limit
                 "next_offset": following[0] if following and following[1:] == (0, 0) else None,
                 "notice": "正文沿 body_reading.next_offset，评论优先沿 next_cursor（--cursor）读完所有片段；next_offset 仅兼容完整线程分页。按片段记录覆盖范围，必要图片实际查看后填 content_review。complete 仅表示缓存文本完整，不证明已读；查询时间不刷新。"}
             # Match the CLI's pretty-printed representation, including its newline.
-            if len(json.dumps(packet, ensure_ascii=False, indent=2).encode("utf-8")) + 1 <= MAX_PACKET_BYTES:
+            if len(json.dumps(packet, ensure_ascii=False, indent=2).encode("utf-8")) + 1 <= max_bytes:
                 return packet
             if min(body_budget, comment_budget) <= 64:
                 raise ValueError("观察元数据过大，无法安全分批返回；请检查本地观察格式")
@@ -605,7 +718,7 @@ def review_packet(root: Path, note_id: str | None = None, offset: int = 0, limit
 def audit_reviews(data: dict[str, Any], root: Path | None = None) -> tuple[list[str], list[str], dict[str, int]]:
     planning = data.get("planning") or {}
     workspace_version = (execution_log.read_json(root / "manifest.json") or {}).get("xhs_comment_research_version") if root else None
-    strict = planning.get("xhs_comment_research_version") in {1, 2} or workspace_version in {1, 2}
+    strict = planning.get("xhs_comment_research_version") in {1, 2, 3} or workspace_version in {1, 2, 3}
     final = (data.get("workflow") or {}).get("phase") == "final"
     blocking: list[str] = []
     warnings: list[str] = []

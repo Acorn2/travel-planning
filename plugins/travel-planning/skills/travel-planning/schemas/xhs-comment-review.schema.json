@@ -34,6 +34,7 @@
         }}
       }
     },
+    "image_notes": {"type": "array", "items": {"$ref": "#/properties/content_review/properties/images/items"}},
     "capture_purpose": {"enum": ["research", "diagnostic"]},
     "diagnostic_reason": {"type": "string", "minLength": 1},
     "reviewed_thread_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
@@ -64,6 +65,10 @@
         "mode": {"enum": ["expanded", "sampled"]},
         "reported_total": {"type": ["string", "integer", "null"]},
         "has_more": {"type": ["boolean", "null"]},
+        "status": {"enum": ["complete", "empty", "sampled", "incomplete", "unknown"]},
+        "returned_top_level": {"type": "integer", "minimum": 0},
+        "returned_replies": {"type": "integer", "minimum": 0},
+        "unknown_reply_threads": {"type": "integer", "minimum": 0},
         "unexpanded_reply_threads": {"type": "integer", "minimum": 0}
       }
     },
@@ -108,9 +113,9 @@
     {"if": {"properties": {"review_status": {"const": "reviewed"}}},
      "then": {"required": ["reason", "insight_decisions"]}},
     {"if": {"properties": {"review_status": {"const": "unavailable"}}},
-     "then": {"required": ["source_url", "reason"], "not": {"required": ["analysis"]}}},
+     "then": {"required": ["reason"], "not": {"required": ["analysis"]}}},
     {"if": {"required": ["capture_id"], "properties": {"review_status": {"const": "reviewed"}}},
-     "then": {"required": ["reviewed_thread_ids"],
+     "then": {
               "properties": {"insight_decisions": {"items": {"required": ["subject", "claim", "comment_ids"]}}}}}
   ],
   "$defs": {
@@ -121,7 +126,8 @@
       "allOf": [
         {"$ref": "#"},
         {"if": {"required": ["capture_id"], "properties": {"review_status": {"const": "reviewed"}}},
-         "then": {"required": ["source_url", "collection", "analysis", "insight_ids", "thread_manifest"]}}
+         "then": {"required": ["source_url", "collection", "analysis", "insight_ids", "thread_manifest", "reviewed_thread_ids"]}},
+        {"if": {"properties": {"review_status": {"const": "unavailable"}}}, "then": {"required": ["source_url"]}}
       ]
     }
   }

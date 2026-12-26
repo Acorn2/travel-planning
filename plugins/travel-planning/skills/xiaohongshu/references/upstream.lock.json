@@ -14,7 +14,7 @@
   },
   "installer": "skills/xiaohongshu/scripts/setup.py",
   "local_repair": {
-    "version": "search-ready-v1",
+    "version": "search-ready-v4",
     "source_sha256": "881350807ed7cc07c47820a5d554c7092593b2a040302cec67e27c6e63d0f7c3",
     "patch": "references/search-wait.patch",
     "source_overlay": "scripts/search_ready.go",

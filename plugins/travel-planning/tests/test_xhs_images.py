@@ -31,17 +31,18 @@ class XhsImagesTest(unittest.TestCase):
                 "imageList": [{"urlDefault": f"https://sns-webpic.xhscdn.com/{i}?secret=private"}
                               for i in range(2)]}, "comments": {"list": [], "hasMore": False}}}
             args = research_sources.build_parser().parse_args(["xhs-sample", "--workspace", str(workspace)])
-            with patch.object(research_sources, "xhs_mcp_token_cache_path", return_value=runtime / "tokens.json"), \
+            with patch.object(research_sources.xhs_client, "XHS_DATA_ROOT", runtime), \
+                 patch.object(research_sources, "xhs_mcp_token_cache_path", return_value=runtime / "tokens.json"), \
                  patch.object(research_sources, "require_xhs_login"), \
                  patch.object(research_sources, "read_xhs_mcp_token_cache", return_value={"notes": {"eat-0": {
-                     "xsec_token": "private", "source_url": "https://www.xiaohongshu.com/explore/eat-0"}}}), \
+                     "xsec_token": "fixture-detail-token", "source_url": "https://www.xiaohongshu.com/explore/eat-0"}}}), \
                  patch.object(research_sources, "xhs_mcp_call", return_value=raw) as upstream, \
                  patch.object(research_sources.time, "sleep"):
                 report = research_sources.xhs_sample(args)
                 packet = report["review_packet"]
                 self.assertEqual(packet["note"]["description"], "详情见图")
                 self.assertEqual(packet["image_reading"]["image_indices"], [1, 2])
-                with patch.object(xhs_images, "fetch_image", return_value=(b"image", "png")) as fetch, \
+                with patch.object(xhs_images.core, "fetch_image", return_value=(b"image", "png")) as fetch, \
                      patch.object(xhs_images.tempfile, "mkdtemp", return_value=str(runtime)):
                     prepared = research_sources.xhs_images(Namespace(note_id=packet["note_id"], indices=[2]))
                 upstream.assert_called_once()
@@ -76,7 +77,7 @@ class XhsImagesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             xhs_images.cache_images(root, "n", [{"urlDefault": f"https://sns-webpic.xhscdn.com/{i}"} for i in range(3)])
-            with patch.object(xhs_images, "fetch_image", return_value=(b"image", "png")) as fetch, \
+            with patch.object(xhs_images.core, "fetch_image", return_value=(b"image", "png")) as fetch, \
                  patch.object(xhs_images.tempfile, "mkdtemp", return_value=str(root)):
                 result = xhs_images.prepare_images(root, "n", [3, 1])
             self.assertEqual([item["image_index"] for item in result["images"]], [3, 1])
@@ -88,15 +89,15 @@ class XhsImagesTest(unittest.TestCase):
 
     def test_rejects_unsafe_host_credentials_and_redirects(self):
         for url in ["https://127.0.0.1/a", "https://sns.xhscdn.com.evil.test/a", "https://evil.test/a", "https://name:secret@sns.xhscdn.com/a", "https://sns.xhscdn.com:443/a"]:
-            self.assertIsNone(xhs_images.image_url({"urlDefault": url}))
-        self.assertEqual(xhs_images.image_url({"urlDefault": "http://sns.xhscdn.com/a#x"}), "https://sns.xhscdn.com/a")
-        self.assertIsNone(xhs_images.NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.test"))
+            self.assertIsNone(xhs_images.core.image_url(url))
+        self.assertEqual(xhs_images.core.image_url("http://sns.xhscdn.com/a#x"), "https://sns.xhscdn.com/a")
+        self.assertIsNone(xhs_images.core.NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.test"))
 
     def test_budget_indices_and_cache_expiry_prevent_download(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             xhs_images.cache_images(root, "n", [{"urlDefault": "https://sns.xhscdn.com/a"}])
-            with patch.object(xhs_images, "fetch_image") as fetch:
+            with patch.object(xhs_images.core, "fetch_image") as fetch:
                 for indices in [[1, 2, 3, 4], [0], [1, 1], [2], [True], []]:
                     with self.assertRaises(ValueError): xhs_images.prepare_images(root, "n", indices)
                 with patch.object(xhs_images.time, "time", return_value=10**12):
@@ -107,22 +108,34 @@ class XhsImagesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             xhs_images.cache_images(root, "n", [{"urlDefault": "https://sns.xhscdn.com/a?secret=private"}])
-            with patch.object(xhs_images, "fetch_image", side_effect=RuntimeError("private signed URL")):
+            with patch.object(xhs_images.core, "fetch_image", side_effect=OSError("private signed URL")):
                 result = xhs_images.prepare_images(root, "n", [1])
             self.assertEqual(result["status"], "unavailable")
             self.assertNotIn("private", json.dumps(result))
             self.assertNotIn("local_path", result["images"][0])
+
+    def test_cdn_restriction_ends_download_and_keeps_links_private(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            xhs_images.cache_images(root, "n", [{"urlDefault": f"https://sns.xhscdn.com/{i}"} for i in range(2)])
+            with patch.object(xhs_images.core, "fetch_image", side_effect=xhs_images.core.XhsError("image_rate_limited")) as fetch:
+                result = xhs_images.prepare_images(root, "n", [1, 2])
+            fetch.assert_called_once()
+            self.assertEqual(result["status"], "image_rate_limited")
+            self.assertNotIn("xhscdn", json.dumps(result))
 
     def test_download_rejects_html_and_oversized_images(self):
         response = MagicMock()
         response.geturl.return_value = "https://sns.xhscdn.com/a"
         opener = MagicMock()
         opener.open.return_value.__enter__.return_value = response
-        with patch.object(xhs_images, "build_opener", return_value=opener):
+        with patch.object(xhs_images.core, "build_opener", return_value=opener):
             response.read.return_value = b"<html>login required</html>"
-            with self.assertRaises(ValueError): xhs_images.fetch_image("https://sns.xhscdn.com/a")
-            response.read.return_value = b"\x89PNG\r\n\x1a\n" + b"0" * xhs_images.MAX_BYTES
-            with self.assertRaises(ValueError): xhs_images.fetch_image("https://sns.xhscdn.com/a")
+            with self.assertRaises(xhs_images.core.XhsError) as error:
+                xhs_images.core.fetch_image("https://sns.xhscdn.com/a")
+            self.assertEqual(error.exception.status, "image_access_denied")
+            response.read.return_value = b"\x89PNG\r\n\x1a\n" + b"0" * xhs_images.core.MAX_BYTES
+            with self.assertRaises(ValueError): xhs_images.core.fetch_image("https://sns.xhscdn.com/a")
 
 
 if __name__ == "__main__":

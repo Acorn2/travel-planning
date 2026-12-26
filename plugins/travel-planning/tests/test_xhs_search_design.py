@@ -44,7 +44,7 @@ class XhsSearchDesignTest(unittest.TestCase):
                  patch.object(s, "cache_xhs_mcp_tokens"), patch.object(s, "xhs_mcp_call", return_value=self.response()) as call, \
                  patch.object(s, "output") as out:
                 self.assertEqual(s.main(), 0)
-                self.assertEqual(call.call_args.args[1], {"keyword": keyword})
+                self.assertEqual(call.call_args.args[1], {"keyword": keyword, "filters": {"note_type": "图文", "publish_time": "半年内"}})
                 self.assertEqual(out.call_args.args[0]["search_design"]["stage"], "discovery")
 
     def test_wrong_discovery_and_duration_are_rejected_before_platform_call(self):

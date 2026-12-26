@@ -249,6 +249,59 @@ class AssembleItineraryTest(unittest.TestCase):
         self.plan_path = self.workspace / "state" / "itinerary-plan.json"
         write_json(self.plan_path, self.plan)
 
+    def test_unscheduled_attraction_config_does_not_create_booking_task(self):
+        self.plan["days"][0]["events"] = []
+        write_json(self.plan_path, self.plan)
+        result = assemble_itinerary.assemble(self.workspace, self.plan_path)
+        self.assertTrue(result["planning"]["attractions"])
+        self.assertEqual(result["planning"]["booking_tasks"], [])
+
+    def test_normalization_preserves_invalid_checkpoint_order_for_audit(self):
+        event = {"type": "attraction", "execution": {"checkpoints": [
+            {"order": 5, "time": "9:00", "end_time": "09:20"}, {"time": "09:10", "end_time": "09:30"}]}}
+        changes = []
+        assemble_itinerary.normalize_event(event, 1, 1, changes)
+        points = event["execution"]["checkpoints"]
+        self.assertEqual(points[0]["order"], 5)
+        points[1]["time"] = "09:20"
+        assemble_itinerary.normalize_event(event, 1, 1, changes)
+        self.assertEqual([point["order"] for point in points], [1, 2])
+        evidence = {"topic": "交通", "insight": "可能施工", "support_count": 1, "contradiction_count": 1,
+                    "community_confidence": "medium"}
+        assemble_itinerary.normalize_community({"community_evidence": [evidence]}, changes)
+        self.assertEqual(evidence["community_confidence"], "low")
+        self.assertTrue(evidence["needs_official_recheck"])
+        self.assertIn("$.planning.community_evidence[0].needs_official_recheck", [r["json_path"] for r in changes])
+
+    def test_upsert_normalize_sync_and_audit(self):
+        import research_workspace
+        self.plan["attraction_events"]["museum"].pop("event_id")
+        self.plan["attraction_events"]["museum"]["start"] = "9:00"
+        self.plan["research_state_sha256"] = "old"
+        write_json(self.plan_path, self.plan)
+        patch_file = self.workspace / "patch.json"
+        write_json(patch_file, {"id": "museum", "name": "新馆名"})
+        args = research_workspace.build_parser().parse_args(["plan-upsert", "--workspace", str(self.workspace),
+                                                             "--section", "attractions", "--input", str(patch_file)])
+        research_workspace.plan_upsert(args)
+        argv = ["assemble", "--workspace", str(self.workspace), "--sync-research-sha", "--audit"]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as out:
+            code = assemble_itinerary.main()
+        report = json.loads(out.getvalue())
+        self.assertEqual(code, 2 if report["blocking"] else 0)
+        data = json.loads((self.workspace / "artifacts/itinerary.json").read_text())
+        event = data["days"][0]["events"][0]
+        self.assertEqual((event["time"], event["id"]), ("09:00", "d1-attraction-1"))
+        self.assertEqual(data["planning"]["attractions"][0]["name"], "新馆名")
+        self.assertEqual(data["planning"]["booking_tasks"][0]["event_id"], event["id"])
+        self.assertTrue(report["normalizations"])
+        state = self.workspace / "state/research.json"
+        write_json(state, {"global_state": {"conflicts": [{"field": "address"}]}})
+        original = self.plan_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "未裁决"):
+            assemble_itinerary.assemble(self.workspace, self.plan_path, sync_sha=True)
+        self.assertEqual(original, self.plan_path.read_bytes())
+
     def tearDown(self) -> None:
         self.temporary.cleanup()
 

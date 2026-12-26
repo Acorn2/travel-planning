@@ -2,21 +2,23 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import importlib.util
 import json
 from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import urlparse
 
-SPEC = importlib.util.spec_from_file_location("execution_log", Path(__file__).with_name("execution_log.py"))
-assert SPEC and SPEC.loader
-execution_log = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(execution_log)
+import sys
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import execution_log
+from lib.xhs_scenes import route_gap_group, route_gap_match, route_gap_queries, scene_for
+from lib.xhs_selection import gap_priorities, gap_title_strength, group_merchants, merchant_names, prioritize, route_context
 
 SUFFIXES = {"eat": ("美食推荐", "小吃推荐"), "play": ("旅游推荐", "旅游攻略")}
-DETAIL_SAMPLE_TOTAL = 15
-DETAIL_SAMPLE_PER_SCOPE = 5
+SAMPLE_TARGETS = {"standard": (8, 4), "deep": (15, 5)}
 RESEARCH_MODES = {"optional", "required"}
 DURATION = re.compile(r"(?:[0-9０-９一二两三四五六七八九十百]+\s*(?:天|日|晚|夜)|[0-9]+\s*[-–~至]\s*[0-9]+\s*(?:天|日)|\b[0-9]+\s*(?:days?|nights?)\b)", re.I)
 
@@ -89,6 +91,7 @@ def quota_required(data: dict[str, Any], workspace: Path | None = None) -> bool:
 def policy_digest(data: dict[str, Any]) -> str:
     planning = data.get("planning") or {}
     return execution_log.fingerprint({"mode": research_mode(data), "cited": xhs_is_cited(data),
+        **({"profile": planning["xhs_sample_profile"]} if "xhs_sample_profile" in planning else {}),
         "fallback_reason": (planning.get("research_contract") or {}).get("xiaohongshu_fallback_reason")})
 
 
@@ -158,9 +161,25 @@ def validate_search(args: Any) -> dict[str, Any] | None:
             "user_request": getattr(args, "user_request", None)}
     if DURATION.search(args.keyword) and not meta["user_request"]:
         raise ValueError("小红书旅行搜索不带天数或几天几夜；天数用于筛选排程，不用于发现关键词")
+    gap = getattr(args, "route_gap", None)
+    if gap is not None:
+        route = execution_log.read_json(root / "selected-route.json") or {}
+        if (stage != "detail" or scope != "play" or meta["target_source_id"] or meta["user_request"]
+                or destination not in required_destinations(root)
+                or not any(q["keyword"] == args.keyword and q["route_gap"] == gap
+                           for q in route_gap_queries(route, destination))):
+            raise ValueError("路线补搜须与已确认路线的缺口配置匹配")
+        return {**meta, "route_gap": gap}
     if stage == "discovery":
         if not is_open_keyword(args.keyword, destination, scope):
             raise ValueError(f"先开放发现，不预设菜品或景点；使用 {discovery_keyword(destination, scope)}")
+    elif stage == "scene":
+        scene = scene_for(args.keyword, destination, scope)
+        if not scene or meta["target_source_id"] or meta["user_request"]:
+            raise ValueError("场景查询须使用本城对应主题的通用场景词；具体对象请走 detail 补查")
+        if destination not in required_destinations(root):
+            raise ValueError("场景查询须使用已确认路线中的城市")
+        meta["scene"] = scene
     elif meta["user_request"]:
         if not str(meta["user_request"]).strip():
             raise ValueError("user_request 必须记录用户明确指定的查询要求")
@@ -182,7 +201,100 @@ def validate_search(args: Any) -> dict[str, Any] | None:
     return meta
 
 
-def store_search(root: Path, payload: dict[str, Any], task_id: str | None = None) -> None:
+def candidate_metadata(rows, filters):
+    """Keep only public display fields. Reject nested provider data in scalar fields."""
+    result = []
+    for row in rows:
+        if not isinstance(row, dict) or not re.fullmatch(r"[A-Za-z0-9_-]+", str(row.get("note_id") or "")):
+            continue
+        item = {"note_id": row["note_id"]}
+        for key in ("title", "author", "note_type"):
+            value = row.get(key)
+            item[key] = value if isinstance(value, str) and "://" not in value else None
+        counts = row.get("interactions")
+        item["interactions"] = {}
+        for key in ("likes", "collections", "comments", "shares"):
+            count = counts.get(key) if isinstance(counts, dict) else None
+            item["interactions"][key] = count if re.fullmatch(r"[0-9.,万亿千kKwW+ ]+", str(count)) else None
+        result.append({**item, "sort_by": filters.get("sort_by", "relevance"), "publish_time": filters.get("publish_time", "all")})
+    return result
+
+
+def interaction_count(value):
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([万千wk]?)\+?", str(value).strip().lower().replace(",", ""))
+    return float(match[1]) * {"": 1, "万": 10000, "w": 10000, "千": 1000, "k": 1000}[match[2]] if match else 0
+
+
+def eligible(search, destination, scope):
+    if (search.get("destination") != destination or search.get("scope") != scope
+            or search.get("status") != "success" or scope not in SUFFIXES):
+        return False
+    keyword = str(search.get("keyword") or "")
+    stage = search.get("stage")
+    if "route_gap" in search:
+        return stage == "detail" and scope == "play" and route_gap_match(keyword, search["route_gap"])
+    if stage == "scene":
+        return bool(search.get("scene")) and scene_for(keyword, destination, scope) == search["scene"]
+    if stage == "detail":
+        target = search.get("target_source") or {}
+        return bool(str(search.get("user_request") or "").strip() or (
+            isinstance(target, dict) and search.get("target_source_id") and target.get("id") == search["target_source_id"]
+            and str(target.get("url", "")).startswith("https://")))
+    return stage == "discovery" and is_open_keyword(keyword, destination, scope)
+
+
+def group_name(search):
+    gap = search.get("route_gap")
+    if route_gap_match(search.get("keyword"), gap):
+        return route_gap_group(gap)
+    return search.get("scene") or ("target" if search["stage"] == "detail" else search["scope"])
+
+
+def active_searches(root, searches):
+    """Keep superseded route-gap observations for audit, but use only current questions."""
+    if not any("route_gap" in item for item in searches):
+        return searches
+    route = execution_log.read_json(root / "selected-route.json") or {}
+    active = {city: route_gap_queries(route, city) for city in required_destinations(root)}
+    return [item for item in searches if "route_gap" not in item or any(
+        query["keyword"] == item["keyword"] and query["route_gap"] == item["route_gap"]
+        for query in active.get(item["destination"], [])
+    )]
+
+
+def rank_candidates(searches, destination, scope, ids, sampled):
+    """Interleave distinct questions and boards, retaining the order of fresh results."""
+    allowed = set(ids) | sampled
+    metadata, boards = {}, {}
+    for search in reversed(searches):
+        if not eligible(search, destination, search.get("scope")):
+            continue
+        for item in search.get("candidates", []):
+            note = item["note_id"]
+            metadata.setdefault(note, item)
+            if search.get("scope") == scope and note in allowed:
+                board = (group_name(search), search["keyword"], item.get("sort_by"))
+                boards.setdefault(board, {}).setdefault(note, item)
+    authors = {metadata[n].get("author") for n in sampled if n in metadata} - {None, ""}
+    positions = {}
+    for index, ((group, _, sort), board) in enumerate(boards.items()):
+        def score(note):
+            counts = board[note].get("interactions", {})
+            key = {"most_liked": "likes", "most_collected": "collections", "most_commented": "comments"}.get(sort)
+            if key:
+                return interaction_count(counts.get(key))
+            return interaction_count(counts.get("collections")) + 2 * interaction_count(counts.get("comments"))
+        ordered = list(board) if sort == "latest" else sorted(board, key=score, reverse=True)
+        read_count = len(sampled.intersection(board))
+        priority = 0 if group in SUFFIXES else 2 if group in {"recent", "pitfalls", "local", "food_pitfalls"} else 1
+        for offset, note in enumerate(n for n in ordered if n not in sampled):
+            position = (read_count + offset, priority, index)
+            positions[note] = min(positions.get(note, position), position)
+    return sorted(ids, key=lambda n: (metadata.get(n, {}).get("note_type") == "video",
+                                      metadata.get(n, {}).get("author") in authors, positions.get(n, (float("inf"),))))
+
+
+def store_search(root: Path, payload: dict[str, Any], task_id: str | None = None) -> str | None:
     meta = payload.get("search_design")
     if not isinstance(meta, dict):
         return
@@ -192,7 +304,11 @@ def store_search(root: Path, payload: dict[str, Any], task_id: str | None = None
              "observed_at_ns": payload.get("observed_at_ns", 0),
              "returned_count": payload.get("returned_count"), "selected_count": payload.get("count"),
              "candidate_note_ids": payload.get("candidate_note_ids", []),
+             "candidates": candidate_metadata(payload.get("candidates", payload.get("results", [])), payload["query"].get("filters", {})),
              "selected_note_ids": [r["note_id"] for r in payload.get("results", []) if r.get("note_id")]}
+    for key in ("filter_quality", "filter_evidence", "warnings"):
+        if key in payload:
+            value[key] = payload[key]
     if payload.get("failure_kind"):
         value["failure_kind"] = payload["failure_kind"]
     if payload.get("search_attempts"):
@@ -204,6 +320,7 @@ def store_search(root: Path, payload: dict[str, Any], task_id: str | None = None
     path = root / "evidence" / task / "xhs-searches" / f"{value['id']}.json"
     if not path.exists():
         execution_log.write_json(path, value)
+    return value["id"]
 
 
 def _valid_detail_capture(item: Any) -> bool:
@@ -235,12 +352,15 @@ def _valid_detail_capture(item: Any) -> bool:
 def _candidate_ids(searches: list[dict[str, Any]], destination: str, scope: str | None = None) -> dict[str, list[str]]:
     result = {key: [] for key in SUFFIXES}
     seen = {key: set() for key in SUFFIXES}
+    opened = {item["scope"] for item in searches if item.get("destination") == destination
+              and item.get("stage") == "discovery" and item.get("scope") in SUFFIXES
+              and item.get("status") in {"success", "no_results"}
+              and is_open_keyword(str(item.get("keyword") or ""), destination, item["scope"])}
     for item in reversed(searches):
         item_scope = item.get("scope")
-        if (item.get("destination") != destination or item.get("stage") != "discovery"
-                or item.get("status") != "success" or item_scope not in SUFFIXES
-                or (scope and item_scope != scope)
-                or not is_open_keyword(str(item.get("keyword") or ""), destination, item_scope)):
+        if item_scope not in opened:
+            continue
+        if (scope and item_scope != scope) or not eligible(item, destination, item_scope):
             continue
         for raw_id in item.get("candidate_note_ids") or []:
             if not isinstance(raw_id, str):
@@ -261,7 +381,11 @@ def _latest_discoveries(searches: list[dict[str, Any]], destination: str) -> dic
     return latest
 
 
-def _progress_for_destination(destination: str, searches: list[dict[str, Any]], captures: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _progress_for_destination(destination: str, searches: list[dict[str, Any]], captures: dict[str, dict[str, Any]],
+                              profile: str = "deep", *, context=None) -> dict[str, Any]:
+    if profile not in SAMPLE_TARGETS:
+        raise ValueError("无效的 xhs_sample_profile")
+    total, per_scope = SAMPLE_TARGETS[profile]
     candidates = _candidate_ids(searches, destination)
     sampled_by_scope = {
         scope: sorted(set(note_ids).intersection(captures))
@@ -269,27 +393,98 @@ def _progress_for_destination(destination: str, searches: list[dict[str, Any]], 
     }
     sampled_unique = set().union(*sampled_by_scope.values())
     latest = _latest_discoveries(searches, destination)
+    groups, gap_groups = {}, {}
+    for item in searches:
+        if item.get("destination") == destination and item.get("status") == "no_results":
+            group = group_name(item)
+            groups.setdefault(group, set())
+            if item.get("route_gap"):
+                gap_groups.setdefault(group, {})
+        if eligible(item, destination, item.get("scope")):
+            group = group_name(item)
+            groups.setdefault(group, set()).update(item.get("candidate_note_ids") or [])
+            if gap := item.get("route_gap"):
+                scores = gap_groups.setdefault(group, {})
+                for card in item.get("candidates", []):
+                    note = card["note_id"]
+                    strength = gap_title_strength(card.get("title") or "", gap)
+                    if strength:
+                        scores[note] = max(scores.get(note, 0), strength)
     counts = {scope: len(sampled_by_scope[scope]) for scope in SUFFIXES}
-    deficits = {scope: max(0, DETAIL_SAMPLE_PER_SCOPE - counts[scope]) for scope in SUFFIXES}
+    deficits = {scope: max(0, per_scope - counts[scope]) for scope in SUFFIXES}
     remaining = {scope: [note_id for note_id in candidates[scope] if note_id not in captures]
                  for scope in SUFFIXES}
+    ranked = {scope: rank_candidates(searches, destination, scope, ids, sampled_unique)
+              for scope, ids in remaining.items()}
+    deferred = {}
+    same_merchant_groups = {}
+    if context is not None:
+        metadata = {}
+        for search in searches:
+            if eligible(search, destination, search.get("scope")):
+                metadata.update({item["note_id"]: item for item in search.get("candidates", [])})
+        for scope, ids in ranked.items():
+            relevant_samples = {n: captures[n] for n in sampled_by_scope[scope]}
+            ranked[scope], deferred[scope] = prioritize(ids, metadata, relevant_samples, scope, context)
+            if scope == "eat":
+                same_merchant_groups = {name: notes for name, notes in group_merchants(metadata, relevant_samples).items()
+                                        if len(notes) > 1}
+        if gap_groups:
+            priority = gap_priorities(gap_groups, set(sampled_by_scope["play"]))
+            ranked["play"].sort(key=lambda note: (note in deferred["play"], -priority.get(note, 0)))
     return {
         "destination": destination,
-        "target_total": DETAIL_SAMPLE_TOTAL,
-        "target_per_scope": DETAIL_SAMPLE_PER_SCOPE,
+        "target_total": total,
+        "target_per_scope": per_scope,
         "sampled_total": len(sampled_unique),
         "sampled_by_scope": counts,
-        "deficit_total": max(0, DETAIL_SAMPLE_TOTAL - len(sampled_unique)),
+        "deficit_total": max(0, total - len(sampled_unique)),
         "deficit_by_scope": deficits,
+        "group_coverage": {group: {"candidates": len(notes), "details": len(notes.intersection(sampled_unique))}
+                           for group, notes in groups.items()},
+        **({"route_gap_coverage": {group: {"title_matches": len(notes),
+                                          "sampled_title_matches": len(sampled_unique.intersection(notes))}
+                                   for group, notes in gap_groups.items()}} if gap_groups else {}),
         "candidate_count_by_scope": {scope: len(candidates[scope]) for scope in SUFFIXES},
         "remaining_candidate_count_by_scope": {scope: len(remaining[scope]) for scope in SUFFIXES},
-        "remaining_candidate_ids_by_scope": remaining,
+        "remaining_candidate_ids_by_scope": ranked,
+        **({"deferred_candidate_ids_by_scope": deferred, "same_merchant_groups": same_merchant_groups}
+           if context is not None else {}),
         "latest_search_by_scope": {
             scope: {key: item[key] for key in ("status", "failure_kind", "checked_at", "id") if key in item}
             for scope, item in latest.items()
         },
-        "complete": len(sampled_unique) >= DETAIL_SAMPLE_TOTAL and all(value == 0 for value in deficits.values()),
+        "complete": len(sampled_unique) >= total and all(value == 0 for value in deficits.values()),
     }
+
+
+def restore_merchant_hints(root: Path, captures: dict[str, dict[str, Any]]) -> None:
+    """Use only the exact preserved body when an older capture has no merchant hint."""
+    unresolved = {note for note, item in captures.items()
+                  if "selection_merchants" not in item and item.get("note_context_digest")}
+    if not unresolved:
+        return
+    cache = root / "state/execution/cache"
+    for path in cache.glob("*.json"):
+        record = execution_log.read_json(path)
+        payload = record.get("payload") if isinstance(record, dict) else None
+        note = payload.get("note") if isinstance(payload, dict) else None
+        if not isinstance(note, dict):
+            continue
+        note_id = note.get("note_id")
+        if not isinstance(note_id, str) or note_id not in unresolved:
+            continue
+        capture = captures[note_id]
+        if (payload.get("checked_at") != capture["checked_at"]
+                or payload.get("capture_purpose", "research") != capture.get("capture_purpose", "research")
+                or execution_log.fingerprint({"note": note, "image_reading": payload.get("image_reading")})
+                != capture.get("note_context_digest")):
+            continue
+        keys = merchant_names(f'{note.get("title") or ""}\n{note.get("description") or ""}')
+        captures[note_id] = {**capture, "selection_merchants": keys if len(keys) == 1 else []}
+        unresolved.remove(note_id)
+        if not unresolved:
+            break
 
 
 def sampling_progress(root: Path, destination: str | None = None) -> dict[str, Any]:
@@ -300,7 +495,7 @@ def sampling_progress(root: Path, destination: str | None = None) -> dict[str, A
         if strict or isinstance(route, dict) and route.get("cities"):
             raise ValueError("采样城市不在已确认路线 cities 中，不能替换逐城验收名单")
         destinations = [destination]
-    searches = records(root)
+    searches = active_searches(root, records(root))
     captures: dict[str, dict[str, Any]] = {}
     for path in sorted((root / "evidence").glob("*/xhs-comments/*.json")):
         item = execution_log.read_json(path)
@@ -314,11 +509,18 @@ def sampling_progress(root: Path, destination: str | None = None) -> dict[str, A
         previous = captures.get(note_id)
         if previous is None or execution_log.parse_stamp(item["checked_at"]) > execution_log.parse_stamp(previous["checked_at"]):
             captures[note_id] = item
-    all_progress = {city: _progress_for_destination(city, searches, captures) for city in destinations}
+    restore_merchant_hints(root, captures)
+    profile = (execution_log.read_json(root / "manifest.json") or {}).get("xhs_sample_profile", "deep")
+    route = execution_log.read_json(root / "selected-route.json") or {}
+    brief = execution_log.read_json(root / "brief.json") or {}
+    all_progress = {
+        city: _progress_for_destination(city, searches, captures, profile, context=route_context(route, brief, city))
+        for city in destinations
+    }
     active = destination or next((city for city, value in all_progress.items() if not value["complete"]), destinations[0])
     progress = all_progress[active]
     public = {city: {key: value for key, value in item.items()
-                    if key not in {"remaining_candidate_ids_by_scope", "latest_search_by_scope"}}
+                    if key not in {"remaining_candidate_ids_by_scope", "latest_search_by_scope", "deferred_candidate_ids_by_scope"}}
               for city, item in all_progress.items()}
     return {"status": "sampling_progress", **progress, "destination_complete": progress["complete"],
             "required_destinations": destinations, "by_destination": public,
@@ -358,14 +560,19 @@ def audit_detail_sample(data: dict[str, Any], workspace: Path | None = None) -> 
             issues.append("已确认路线城市名单已变更或未完整装配，请重新装配；当前应研究：" + "、".join(actual))
         destinations = actual
     captures = {str(item.get("note_id")): item for item in reviews if _valid_detail_capture(item)}
+    settings = execution_log.read_json(workspace / "manifest.json") if workspace else planning
+    profile = settings.get("xhs_sample_profile", "deep")
+    if profile not in SAMPLE_TARGETS or planning.get("xhs_sample_profile", "deep") != profile:
+        return ["小红书采样档位无效或与工作区不一致，请重新装配"]
+    total, per_scope = SAMPLE_TARGETS[profile]
     for destination in destinations:
-        progress = _progress_for_destination(destination, searches, captures)
+        progress = _progress_for_destination(destination, searches, captures, profile)
         if progress["complete"]:
             continue
         eat, play = progress["sampled_by_scope"]["eat"], progress["sampled_by_scope"]["play"]
         issues.append(
-            f"{destination} 小红书详情采样未达标：已实际读取 {progress['sampled_total']}/{DETAIL_SAMPLE_TOTAL} 篇独立笔记，"
-            f"吃 {eat}/{DETAIL_SAMPLE_PER_SCOPE}、玩 {play}/{DETAIL_SAMPLE_PER_SCOPE}；"
+            f"{destination} 小红书详情采样未达标：已实际读取 {progress['sampled_total']}/{total} 篇独立笔记，"
+            f"吃 {eat}/{per_scope}、玩 {play}/{per_scope}；"
             f"总量还差 {progress['deficit_total']} 篇，吃/玩分别还差 "
             f"{progress['deficit_by_scope']['eat']}/{progress['deficit_by_scope']['play']} 篇"
         )
@@ -417,7 +624,7 @@ def observation_state(root: Path, *, now: datetime | None = None) -> dict[str, A
             age = (now - execution_log.parse_stamp(item["checked_at"])).total_seconds()
             recent = 0 <= age <= 600
             value["latest_search"] = {key: item[key] for key in
-                ("id", "checked_at", "status", "keyword", "returned_count", "failure_kind") if key in item}
+                ("id", "checked_at", "status", "keyword", "returned_count", "failure_kind", "filter_quality", "warnings") if key in item}
             value["latest_search"]["age_seconds"] = round(age)
             value["can_reuse_search_result"] = recent and item["status"] == "success"
             value["detail_observations"] = [{"note_id": note_id, "checked_at": captures[note_id]["checked_at"],
@@ -431,7 +638,8 @@ def observation_state(root: Path, *, now: datetime | None = None) -> dict[str, A
                     value["next_action"] = "review_detail_evidence" if value["detail_observations"] else "read_details_and_comments"
             elif item["status"] == "no_results":
                 value["next_action"] = "review_empty_result" if recent else "refresh_discovery"
-            elif item.get("failure_kind") in {"login_required", "verification_required", "quota_exceeded"}:
+            elif item.get("failure_kind") in {"login_required", "verification_required", "quota_exceeded",
+                                               "access_restricted", "restriction_unknown"}:
                 value["next_action"] = "check_login_or_platform_restriction"
             else:
                 value["next_action"] = "inspect_current_failure" if recent else "refresh_discovery"
@@ -441,7 +649,36 @@ def observation_state(root: Path, *, now: datetime | None = None) -> dict[str, A
             "required_destinations": destinations,
             "xhs_research_mode": mode,
             "detail_sampling": progress,
-            "notice": "数量进度不等于最终交付门槛：optional 模式未引用小红书时无需15篇，正式引用或 required 模式才验收配额。历史失败不能证明当前服务不可用；搜索列表、正文与评论分别验收。未调用详情不能说评论读取失败。"}
+            "notice": "数量进度不等于最终交付门槛：optional 模式未引用小红书时无需采样配额，正式引用或 required 模式才验收配额。历史失败不能证明当前服务不可用；搜索列表、正文与评论分别验收。未调用详情不能说评论读取失败。"}
+
+
+def filter_evidence_matches(item):
+    if "filter_quality" not in item and "filter_evidence" not in item:
+        return True  # Legacy observations do not prove a filter change.
+    evidence = item.get("filter_evidence")
+    if not isinstance(evidence, dict):
+        return False
+    requested = evidence.get("requested_filters")
+    submitted = evidence.get("submitted_filters")
+    applied = evidence.get("applied_filters")
+    quality = item.get("filter_quality")
+    if not isinstance(requested, dict) or not isinstance(submitted, dict):
+        return False
+    defaults = {"sort_by": "relevance", "note_type": "all", "publish_time": "all",
+                "location": "all", "search_scope": "all"}
+    if set(requested) != set(defaults):
+        return False
+    parameters = item.get("parameters")
+    if not isinstance(parameters, dict) or parameters.get("filters") != (applied or defaults):
+        return False
+    confirmation = evidence.get("filter_confirmation")
+    if quality == "degraded":
+        return confirmation == "not_requested" and requested != defaults and submitted == applied == defaults
+    if submitted != requested or confirmation != quality:
+        return False
+    if quality == "unconfirmed":
+        return applied is None and requested != defaults
+    return applied == submitted and quality == ("not_requested" if requested == defaults else "confirmed")
 
 
 def audit_searches(data: dict[str, Any], workspace: Path | None = None) -> tuple[list[str], list[str]]:
@@ -480,6 +717,7 @@ def audit_searches(data: dict[str, Any], workspace: Path | None = None) -> tuple
             if not any(item.get("keyword") == keyword for item in items):
                 issues.append("研究契约的小红书关键词缺少对应实际搜索记录")
     seen_open = set()
+    attempted_open = set()
     source_ids = {s.get("id") for s in data.get("sources") or [] if isinstance(s, dict)}
     catalog = source_catalog(workspace) if workspace is not None else None
     for item in items:
@@ -490,11 +728,21 @@ def audit_searches(data: dict[str, Any], workspace: Path | None = None) -> tuple
         user_request = isinstance(item.get("user_request"), str) and bool(item["user_request"].strip())
         if DURATION.search(keyword) and not user_request:
             issues.append("小红书关键词包含旅行天数，缺少用户明确要求")
-        if item.get("stage") == "discovery":
+        if "route_gap" in item:
+            if (item.get("stage") != "detail" or scope != "play" or (destination, scope) not in attempted_open
+                    or not route_gap_match(keyword, item["route_gap"])
+                    or item.get("target_source_id") or user_request):
+                issues.append("小红书路线补搜缺少前置开放搜索或路线缺口与关键词不匹配")
+        elif item.get("stage") == "discovery":
             if not is_open_keyword(keyword, destination, scope):
                 issues.append("小红书发现关键词预设了具体对象，必须先发现吃什么、玩什么")
-            elif item.get("status") == "success":
-                seen_open.add((destination, scope))
+            elif item.get("status") in {"success", "no_results"}:
+                attempted_open.add((destination, scope))
+                if item["status"] == "success":
+                    seen_open.add((destination, scope))
+        elif item.get("stage") == "scene":
+            if not item.get("scene") or scene_for(keyword, destination, scope) != item["scene"]:
+                issues.append("小红书场景词与目的地或主题不符")
         elif item.get("stage") == "detail":
             target_id = item.get("target_source_id")
             target = item.get("target_source")
@@ -512,6 +760,8 @@ def audit_searches(data: dict[str, Any], workspace: Path | None = None) -> tuple
         else:
             issues.append("小红书搜索阶段无效")
         if item.get("status") in {"success", "no_results"}:
+            if not filter_evidence_matches(item):
+                issues.append("小红书筛选状态与生效证据不符")
             returned, selected = item.get("returned_count"), item.get("selected_count")
             ids = item.get("candidate_note_ids")
             if (type(returned) is not int or type(selected) is not int or not isinstance(ids, list)

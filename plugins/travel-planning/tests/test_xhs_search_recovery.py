@@ -80,11 +80,11 @@ class XhsSearchRecoveryTest(unittest.TestCase):
         for message, expected in [
             ("登录已过期", "login_required"),
             ("not logged in", "login_required"),
-            ("context deadline exceeded; 请完成验证码", "verification_required"),
-            ("设备验证", "verification_required"),
-            ("触发风控", "verification_required"),
-            ("操作频繁", "verification_required"),
-            ("429 rate limit", "quota_exceeded"),
+            ("context deadline exceeded; 请完成验证码", "restriction_unknown"),
+            ("设备验证", "restriction_unknown"),
+            ("触发风控", "restriction_unknown"),
+            ("操作频繁", "restriction_unknown"),
+            ("429 rate limit", "mcp_rate_limited"),
         ]:
             with self.subTest(message=message), patch.object(s, "xhs_mcp_call",
                 side_effect=s.AdapterError("provider_error", message)) as call:
@@ -181,6 +181,13 @@ class XhsSearchRecoveryTest(unittest.TestCase):
 
 
 class XhsLiveLoginCheckTest(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        account = patch.object(s.xhs_client, "XHS_DATA_ROOT", Path(home.name))
+        account.start()
+        self.addCleanup(account.stop)
+
     def test_real_http_mcp_error_rechecks_login_then_recovers(self):
         calls = []
 
@@ -249,7 +256,7 @@ class XhsLiveLoginCheckTest(unittest.TestCase):
         with patch.object(s, "xhs_mcp_call", return_value={"text": "请完成设备验证"}):
             with self.assertRaises(s.AdapterError) as error:
                 s.xhs_login_status(s.argparse.Namespace())
-        self.assertEqual(error.exception.failure_kind, "verification_required")
+        self.assertEqual(error.exception.failure_kind, "restriction_unknown")
 
     def test_expired_login_as_tool_error_is_recognized(self):
         with patch.object(s, "xhs_mcp_call", side_effect=s.AdapterError("provider_error", "登录已失效")):

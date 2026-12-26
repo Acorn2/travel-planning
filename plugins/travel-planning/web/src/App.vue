@@ -65,6 +65,20 @@ function openDay(id, scroll = true) {
 
 function restoreHash() {
   const hash = window.location.hash;
+  if (/^#(event-\d+|guide-[\w-]+|chapter-\d+-[a-z]+)$/.test(hash)) {
+    const target = document.getElementById(hash.slice(1));
+    if (target) {
+      const day = target.closest("details.day");
+      activeView.value = day ? "detail" : "focus";
+      nextTick(() => {
+        if (day) pageEnhancements.showDay(day.id);
+        target.setAttribute("tabindex", "-1");
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: "start" });
+      });
+      return;
+    }
+  }
   if (/^#day-\d+$/.test(hash)) {
     openDay(hash.slice(1));
     return;

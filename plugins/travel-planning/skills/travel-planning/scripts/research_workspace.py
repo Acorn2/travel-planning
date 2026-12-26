@@ -5,28 +5,27 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
 
-EVIDENCE_SPEC = importlib.util.spec_from_file_location("research_evidence", Path(__file__).with_name("research_evidence.py"))
-assert EVIDENCE_SPEC and EVIDENCE_SPEC.loader
-research_evidence = importlib.util.module_from_spec(EVIDENCE_SPEC)
-EVIDENCE_SPEC.loader.exec_module(research_evidence)
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-EXECUTION_SPEC = importlib.util.spec_from_file_location("execution_log", Path(__file__).with_name("execution_log.py"))
-assert EXECUTION_SPEC and EXECUTION_SPEC.loader
-execution_log = importlib.util.module_from_spec(EXECUTION_SPEC)
-EXECUTION_SPEC.loader.exec_module(execution_log)
+import research_evidence
+
+import execution_log
+from lib.travel_needs import excludes_driving, normalize_needs, plan_research, self_drive_mode
 
 
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -90,6 +89,19 @@ DOMAIN_SHARED_ENTITY_TYPES = {
     "weather-risk": set(),
     "weather": set(),
 }
+DEFAULT_ASSIGNMENTS = {
+    "attractions": "核对景点官方开放、票价、预约、出入口与必达节点。",
+    "food-community": "发现餐饮、核实门店与住宿区域，按当前档位采集社区观察。",
+    "route-weather": "核对城际交通、路线、天气、餐窗绕行与行前风险。",
+}
+DOMAIN_TEMPLATES["food-community"] = "food-community.json"
+DOMAIN_ENTITY_KEYS["food-community"] = DOMAIN_ENTITY_KEYS["stay-food"] | DOMAIN_ENTITY_KEYS["restaurants"]
+DOMAIN_SHARED_ENTITY_TYPES["food-community"] = DOMAIN_SHARED_ENTITY_TYPES["stay-food"] | DOMAIN_SHARED_ENTITY_TYPES["restaurants"]
+INVENTORY_PRODUCTS_BY_DOMAIN["food-community"] = INVENTORY_PRODUCTS_BY_DOMAIN["stay-food"]
+DOMAIN_TEMPLATES["route-weather"] = "route-weather.json"
+DOMAIN_ENTITY_KEYS["route-weather"] = DOMAIN_ENTITY_KEYS["route-data"] | DOMAIN_ENTITY_KEYS["weather-risk"]
+DOMAIN_SHARED_ENTITY_TYPES["route-weather"] = DOMAIN_SHARED_ENTITY_TYPES["route-data"] | DOMAIN_SHARED_ENTITY_TYPES["weather-risk"]
+INVENTORY_PRODUCTS_BY_DOMAIN["route-weather"] = INVENTORY_PRODUCTS_BY_DOMAIN["route-data"]
 SHARED_ENTITY_TYPES = {
     "attraction", "place", "transport_hub", "lodging", "restaurant", "route_anchor"
 }
@@ -102,11 +114,7 @@ COMMUNITY_TARGET_TYPES = {
     "attraction", "restaurant", "lodging", "place", "transport_hub",
     "route_anchor", "transport_edge", "meal", "route", "weather", "trip",
 }
-COMMUNITY_RECHECK_KEYWORDS = (
-    "开放", "施工", "营业", "价格", "预约", "购票", "交通", "停车", "安全",
-    "open", "construction", "hours", "price", "reservation", "ticket",
-    "transport", "parking", "safety",
-)
+COMMUNITY_RECHECK_KEYWORDS = research_evidence.COMMUNITY_RECHECK_KEYWORDS
 SOURCE_AUTHORITY_RANKS = {
     "official": 4,
     "official_operator": 4,
@@ -343,7 +351,9 @@ def workspace_path(value: str) -> Path:
 
 def init_workspace(args: argparse.Namespace) -> dict[str, Any]:
     trip_id = valid_id(args.trip_id, "trip_id")
-    xhs_mode = getattr(args, "xhs_mode", "optional")
+    profile = getattr(args, "profile", "standard")
+    sample_profile = getattr(args, "xhs_profile", None) or ("deep" if profile == "deep" else "standard")
+    xhs_mode = getattr(args, "xhs_mode", None) or ("required" if profile == "deep" else "optional")
     if not isinstance(xhs_mode, str) or xhs_mode not in research_evidence.xhs_search_contract.RESEARCH_MODES:
         raise WorkspaceError("小红书研究模式必须为 optional 或 required")
     root = Path(args.root).expanduser().resolve()
@@ -352,8 +362,6 @@ def init_workspace(args: argparse.Namespace) -> dict[str, Any]:
         raise WorkspaceError(f"工作区目标是一个文件，不会覆盖：{workspace}")
     if workspace.exists() and any(workspace.iterdir()):
         raise WorkspaceError(f"工作区已存在且非空，不会覆盖：{workspace}")
-    for name in ("assignments", "results", "sources", "snapshots", "state", "artifacts", "evidence/main/files"):
-        (workspace / name).mkdir(parents=True, exist_ok=True)
     brief: dict[str, Any] = {
         "destination": args.destination,
         "date_range": args.date_range,
@@ -361,8 +369,6 @@ def init_workspace(args: argparse.Namespace) -> dict[str, Any]:
         "origin": args.origin,
         "budget": args.budget,
         "lodging_mode": "area",
-        "preferences": args.preferences or [],
-        "constraints": args.constraints or [],
         "updated_at": now(),
     }
     if args.brief_file:
@@ -371,11 +377,22 @@ def init_workspace(args: argparse.Namespace) -> dict[str, Any]:
             raise WorkspaceError("--brief-file 必须是 JSON 对象")
         brief.update(extra)
 
+    try:
+        normalize_needs(brief, preferences=args.preferences, constraints=args.constraints)
+        priorities = plan_research(brief, profile, xhs_mode)
+    except ValueError as error:
+        raise WorkspaceError(str(error)) from error
+    for name in ("assignments", "results", "sources", "snapshots", "state", "artifacts", "evidence/main/files"):
+        (workspace / name).mkdir(parents=True, exist_ok=True)
+    brief["planning_profile"] = profile
     manifest = {
+        "research_priorities_version": 1,
+        "planning_profile": profile,
         "workspace_version": WORKSPACE_VERSION,
         "research_contract_version": 1,
         "query_design_version": 1,
-        "xhs_comment_research_version": 2,
+        "xhs_sample_profile": sample_profile,
+        "xhs_comment_research_version": 3,
         "xhs_search_design_version": 1,
         "xhs_detail_sampling_version": 1,
         "xhs_research_mode": xhs_mode,
@@ -402,35 +419,61 @@ def init_workspace(args: argparse.Namespace) -> dict[str, Any]:
         "research_contract": {"version": 1, "query_design_version": 1, "capabilities": {}, "queries": [], "decisions": []},
     })
     write_json(workspace / "route-proposals.json", [])
-    return {"status": "created", "workspace": str(workspace), "trip_id": trip_id}
+    return {"status": "created", "workspace": str(workspace), "trip_id": trip_id,
+            "research_priorities": priorities}
 
 
+def assignment_lock(command):
+    """Keep route changes and task writes out of a default assignment refresh."""
+    @wraps(command)
+    def locked(args):
+        workspace = workspace_path(args.workspace)
+        with execution_log.query_lock(workspace / "assignments/.default.lock"):
+            return command(args)
+    return locked
+
+
+@assignment_lock
 def select_route(args: argparse.Namespace) -> dict[str, Any]:
     workspace = workspace_path(args.workspace)
     route = read_json(Path(args.route_file).expanduser().resolve())
     if not isinstance(route, dict) or not route.get("id"):
         raise WorkspaceError("已选路线必须是包含 id 的 JSON 对象")
+    brief = read_json(workspace / "brief.json")
+    if excludes_driving(brief) and (route.get("xhs_route_gaps") or self_drive_mode(route.get("transport"))):
+        raise WorkspaceError("不自驾的行程不能选择自驾路线或车辆补搜")
     manifest = read_json(workspace / "manifest.json")
     if manifest.get("xhs_detail_sampling_version") == 1:
         try:
             route["cities"] = research_evidence.xhs_search_contract.route_cities(route)
+            for city in route["cities"]:
+                research_evidence.xhs_search_contract.route_gap_queries(route, city)
         except ValueError as error:
             raise WorkspaceError(str(error)) from error
+    response = {"status": "selected", "workspace": str(workspace), "route_id": route["id"]}
+    selected = workspace / "selected-route.json"
+    if selected.is_file() and manifest.get("selected_route_id") == route["id"]:
+        previous = read_json(selected)
+        if dict(previous, selected_at=None) == dict(route, selected_at=None):
+            return response
     route["selected_at"] = route.get("selected_at") or now()
-    write_json(workspace / "selected-route.json", route)
+    write_json(selected, route)
     manifest["phase"] = "confirmed_planning"
     manifest["selected_route_id"] = route["id"]
     manifest["updated_at"] = now()
     write_json(workspace / "manifest.json", manifest)
-    return {"status": "selected", "workspace": str(workspace), "route_id": route["id"]}
+    return response
 
 
+@assignment_lock
 def set_xhs_mode(args: argparse.Namespace) -> dict[str, Any]:
     workspace = workspace_path(args.workspace)
     if (not isinstance(args.mode, str) or args.mode not in research_evidence.xhs_search_contract.RESEARCH_MODES
             or not isinstance(args.reason, str) or not args.reason.strip()):
         raise WorkspaceError("变更小红书研究模式须提供 optional/required 和具体原因")
     manifest = read_json(workspace / "manifest.json")
+    if getattr(args, "xhs_profile", None):
+        manifest["xhs_sample_profile"] = args.xhs_profile
     manifest.update(xhs_research_mode=args.mode, xhs_mode_reason=args.reason.strip(),
                     xhs_detail_sampling_version=1, xhs_search_design_version=1, updated_at=now())
     write_json(workspace / "manifest.json", manifest)
@@ -438,7 +481,12 @@ def set_xhs_mode(args: argparse.Namespace) -> dict[str, Any]:
             "notice": "已保留全部搜索与评论观察；模式变更后重新装配、审计并渲染。正式引用小红书仍须完成配额。"}
 
 
+@assignment_lock
 def assign(args: argparse.Namespace) -> dict[str, Any]:
+    return _assign(args)
+
+
+def _assign(args: argparse.Namespace) -> dict[str, Any]:
     workspace = workspace_path(args.workspace)
     task_id = valid_id(args.task_id, "task_id")
     target = workspace / "assignments" / f"{task_id}.json"
@@ -507,6 +555,7 @@ def assign(args: argparse.Namespace) -> dict[str, Any]:
         "domain": args.domain,
         "stage": stage,
         "instructions": args.instructions,
+        "owned_fields": sorted(DOMAIN_ENTITY_KEYS.get(args.domain, ())),
         "depends_on": dependencies,
         "read_first": read_first,
         "input_paths": [*read_first, *([template_relative] if template_relative else []), f"assignments/{task_id}.json"],
@@ -541,8 +590,75 @@ def assign(args: argparse.Namespace) -> dict[str, Any]:
         "submit_command": f"python3 skills/travel-planning/scripts/research_workspace.py submit --workspace {workspace} --task-id {task_id} --result-file <result.json> --sources-file <sources.json>",
         "created_at": now(),
     }
+    manifest = read_json(workspace / "manifest.json")
+    if manifest.get("research_priorities_version") == 1:
+        try:
+            payload["research_priorities"] = plan_research(
+                read_json(workspace / "brief.json"), manifest["planning_profile"], manifest["xhs_research_mode"])
+        except ValueError as error:
+            raise WorkspaceError(str(error)) from error
     write_json(target, payload)
     return {"status": "assigned", "workspace": str(workspace), "assignment": payload}
+
+
+def archive_default_work(workspace, tasks, rollback):
+    history = workspace / "state/assignment-history"
+    history.mkdir(exist_ok=True)
+    archive = Path(tempfile.mkdtemp(prefix="revision-", dir=history))
+    paths = ["state/research.json", "state/sources.json", "state/source-snapshots.json", "state/archive.json"]
+    for task in tasks:
+        paths.extend([f"assignments/{task}.json", f"assignments/templates/{task}.result-template.json",
+                      f"results/{task}.json", f"sources/{task}.jsonl", f"snapshots/{task}", f"evidence/{task}"])
+    for relative in paths:
+        source = workspace / relative
+        if source.exists():
+            target = archive / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source.rename(target)
+            rollback.callback(target.replace, source)
+    return str(archive.relative_to(workspace))
+
+
+@assignment_lock
+def assign_default(args):
+    workspace = workspace_path(args.workspace)
+    if not (workspace / "selected-route.json").is_file():
+        raise WorkspaceError("路线尚未确认，不应分配深度调研任务")
+    assignments = {}
+    stale = []
+    # Check the whole batch before moving any task or merged state.
+    for task, instructions in DEFAULT_ASSIGNMENTS.items():
+        path = workspace / "assignments" / (task + ".json")
+        if not path.exists():
+            continue
+        existing = read_json(path)
+        template = f"assignments/templates/{task}.result-template.json"
+        if (existing.get("task_id") != task or existing.get("domain") != task
+                or existing.get("instructions") != instructions or existing.get("stage")
+                or existing.get("depends_on") or existing.get("result_template") != template):
+            raise WorkspaceError(f"已有自定义任务 {task}，请保留原分工")
+        if (not (workspace / template).is_file()
+                or hashlib.sha256((workspace / template).read_bytes()).hexdigest() != existing.get("template_digest")):
+            raise WorkspaceError(f"任务 {task} 模板缺失或已修改，不会覆盖")
+        if revision_digest(workspace, existing["revision_inputs"]) != existing["input_revision"]:
+            stale.append(task)
+        else:
+            assignments[task] = existing
+
+    report = {"status": "assigned"}
+    with ExitStack() as rollback:
+        if stale:
+            report["archive"] = archive_default_work(workspace, stale, rollback)
+            report["refreshed_tasks"] = stale
+        for task, instructions in DEFAULT_ASSIGNMENTS.items():
+            if task in assignments:
+                continue
+            request = argparse.Namespace(workspace=args.workspace, domain=task, task_id=task,
+                                         instructions=instructions, depends_on=[])
+            assignments[task] = _assign(request)["assignment"]
+        rollback.pop_all()
+    report["assignments"] = [assignments[task] for task in DEFAULT_ASSIGNMENTS]
+    return report
 
 
 def validate_result_contract(result: dict[str, Any]) -> None:
@@ -796,10 +912,10 @@ def validate_inventory_bindings(result: dict[str, Any], snapshots: list[dict[str
     domain = str(result.get("domain") or "")
     entities = result.get("entities") or {}
     candidate_groups = []
-    if domain in {"route-data", "transport"}:
+    if domain in {"route-data", "transport", "route-weather"}:
         candidate_groups.append(("transport_edges", entities.get("transport_edges") or []))
         candidate_groups.append(("intercity_options", entities.get("intercity_options") or []))
-    if domain in {"stay-food", "stay_food"}:
+    if domain in {"stay-food", "stay_food", "food-community"}:
         candidate_groups.append(("lodging_options", entities.get("lodging_options") or []))
     for group_name, candidates in candidate_groups:
         for candidate in candidates:
@@ -1067,6 +1183,7 @@ def source_evidence_record(source: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@assignment_lock
 def archive(args: argparse.Namespace) -> dict[str, Any]:
     workspace = workspace_path(args.workspace)
     target = evidence_record_path(workspace, args.task_id, args.record_id)
@@ -1144,6 +1261,7 @@ def collect_archive_records(workspace: Path) -> list[dict[str, Any]]:
     return records
 
 
+@assignment_lock
 def submit(args: argparse.Namespace) -> dict[str, Any]:
     workspace = workspace_path(args.workspace)
     task_id = valid_id(args.task_id, "task_id")
@@ -1493,6 +1611,7 @@ def merge_community_evidence(
     return output, conflicts
 
 
+@assignment_lock
 def merge(args: argparse.Namespace) -> dict[str, Any]:
     workspace = workspace_path(args.workspace)
     snapshot = collect_status(workspace)
@@ -1715,6 +1834,61 @@ def query_reuse(args: argparse.Namespace) -> dict[str, Any]:
         return {"reusable": False, "reason": "未找到同平台、工具、公开参数且仍有效的已读来源"}
 
 
+PLAN_SECTIONS = ("days", "attractions", "meal_options", "transport_edges", "lodging_options",
+                 "weather", "community_evidence", "xhs_comment_reviews")
+
+
+def plan_upsert(args):
+    from assemble_itinerary import deep_merge, load_collections
+    workspace = workspace_path(args.workspace)
+    path = workspace / "state/itinerary-plan.json"
+    incoming = read_json(Path(args.input))
+    entries = incoming if isinstance(incoming, list) else [incoming]
+    section = args.section
+    field = {"days": "date", "xhs_comment_reviews": "note_id"}.get(section, "id")
+    def identity(item):
+        if not isinstance(item, dict):
+            raise WorkspaceError("局部合并条目必须是对象")
+        if section == "community_evidence" and not item.get("id"):
+            key = tuple(item.get(k) for k in ("target_entity_id", "target_entity_type", "topic", "insight"))
+            if all(isinstance(v, str) and v for v in key):
+                return key
+        key = item.get(field)
+        if not isinstance(key, str) or not key.strip():
+            raise WorkspaceError(f"{section} 条目缺少 {field}")
+        return key
+    with execution_log.query_lock(path.with_suffix(".lock")):
+        plan = read_json(path)
+        owner = plan if section == "days" else plan.setdefault("planning", {})
+        if section not in {"days", "community_evidence", "xhs_comment_reviews"} and section not in owner:
+            plan.setdefault("collections", {}).setdefault(section, {"items": []})
+        binding = plan.get("collections", {}).get(section)
+        if binding and section not in owner and section != "community_evidence":
+            field = binding.get("id_key") or field
+            collections, _ = load_collections(workspace, {"collections": {section: binding}})
+            original = {identity(item) for item in collections[section]}
+            appended = {identity(item): item for item in binding.get("append", [])}
+            for item in entries:
+                key = identity(item)
+                if key in appended or key not in original:
+                    appended[key] = deep_merge(appended.get(key, {}), item)
+                else:
+                    patches = binding.setdefault("patches", {})
+                    patches[key] = deep_merge(patches.get(key, {}), item)
+            binding["append"] = list(appended.values())
+        else:
+            existing = owner.get(section, [])
+            by_key = {identity(item): item for item in existing}
+            if len(by_key) != len(existing):
+                raise WorkspaceError(f"{section} 已有重复标识")
+            for item in entries:
+                key = identity(item)
+                by_key[key] = deep_merge(by_key.get(key, {}), item)
+            owner[section] = list(by_key.values())
+        write_json(path, plan)
+    return {"status": "updated", "section": section, "count": len(entries)}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1730,15 +1904,28 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--preferences", action="append")
     command.add_argument("--constraints", action="append")
     command.add_argument("--brief-file")
-    command.add_argument("--xhs-mode", choices=sorted(research_evidence.xhs_search_contract.RESEARCH_MODES), default="optional",
-                         help="小红书默认可选；required 表示必须达到逐城15篇配额")
+    command.add_argument("--xhs-mode", choices=sorted(research_evidence.xhs_search_contract.RESEARCH_MODES), default=None,
+                         help="小红书默认可选；required 表示必须达到当前档位逐城配额")
+    command.add_argument("--xhs-profile", choices=["standard", "deep"])
+    command.add_argument("--profile", choices=["fast", "standard", "deep"], default="standard")
     command.set_defaults(handler=init_workspace)
 
     command = subparsers.add_parser("set-xhs-mode", help="按明确需求变更本次小红书研究模式，保留观察并要求重新装配")
     command.add_argument("--workspace", required=True)
     command.add_argument("--mode", choices=sorted(research_evidence.xhs_search_contract.RESEARCH_MODES), required=True)
     command.add_argument("--reason", required=True)
+    command.add_argument("--xhs-profile", choices=["standard", "deep"], default=None)
     command.set_defaults(handler=set_xhs_mode)
+
+    command = subparsers.add_parser("assign-default")
+    command.add_argument("--workspace", required=True)
+    command.set_defaults(handler=assign_default)
+
+    command = subparsers.add_parser("plan-upsert")
+    command.add_argument("--workspace", required=True)
+    command.add_argument("--section", required=True, choices=PLAN_SECTIONS)
+    command.add_argument("--input", required=True)
+    command.set_defaults(handler=plan_upsert)
 
     command = subparsers.add_parser("select-route", help="保存用户已确认的路线")
     command.add_argument("--workspace", required=True)

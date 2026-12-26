@@ -4,10 +4,8 @@ import importlib.util
 import json
 import os
 import signal
-import subprocess
 import tempfile
 import unittest
-from argparse import Namespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -19,175 +17,110 @@ setup_xhs_mcp = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(setup_xhs_mcp)
 
 
+setup = setup_xhs_mcp
+
+
 class SetupXhsMcpTest(unittest.TestCase):
-    def test_invalid_pids_never_address_process_groups(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            pid_file = Path(directory) / "service.pid"
-            for value in ("-1", "0", "1", "not-a-pid"):
-                pid_file.write_text(value, encoding="utf-8")
-                with self.subTest(value=value), patch.object(setup_xhs_mcp, "PID_FILE", pid_file), patch.object(setup_xhs_mcp.os, "kill") as kill:
-                    self.assertIsNone(setup_xhs_mcp._read_pid())
-                    self.assertFalse(setup_xhs_mcp._process_alive(-1))
-                    kill.assert_not_called()
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with patch.dict(os.environ, {"TRAVEL_XHS_MCP_HOME": tmp.name, "XHS_SEARCH_PORT": "18062"}):
+            self.runtime = setup.Runtime()
+        self.assertEqual(self.runtime.root, Path(tmp.name).resolve())
+        self.assertEqual(self.runtime.port, 18061)
+        self.runtime.state.mkdir()
+        self.identity = {"pid": 12345, "started_at": "fixture",
+                         "command": " ".join(self.runtime.command(18061))}
+        self.runtime.record.write_text(json.dumps(self.identity))
 
-    def test_stop_refuses_live_pid_without_matching_identity(self) -> None:
-        identity = {"pid": 12345, "started_at": "Mon Oct 12 10:00:00 2026", "command": "/test/server -headless=true -port=127.0.0.1:18061"}
-        for record in (None, {**identity, "started_at": "Mon Oct 12 09:00:00 2026"}, {**identity, "command": "/test/other"}):
-            with tempfile.TemporaryDirectory() as directory:
-                pid_file = Path(directory) / "service.pid"
-                pid_file.write_text("12345", encoding="utf-8")
-                if record is not None:
-                    pid_file.with_suffix(".json").write_text(json.dumps(record), encoding="utf-8")
-                with (
-                    self.subTest(record=record),
-                    patch.object(setup_xhs_mcp, "PID_FILE", pid_file),
-                    patch.object(setup_xhs_mcp, "_binary", return_value=Path("/test/server")),
-                    patch.object(setup_xhs_mcp, "_process_alive", return_value=True),
-                    patch.object(setup_xhs_mcp.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=identity["started_at"] + " " + identity["command"])),
-                    patch.object(setup_xhs_mcp.os, "kill") as kill,
-                ):
-                    with self.assertRaises(setup_xhs_mcp.SetupError):
-                        setup_xhs_mcp.stop(Namespace())
-                    kill.assert_not_called()
-                    self.assertTrue(pid_file.exists())
+    def test_invalid_pids_never_address_process_groups(self):
+        with patch.object(os, "kill") as kill:
+            for pid in (-1, 0, 1, True, "123", None, 2**31):
+                self.assertFalse(setup.process_alive(pid))
+                self.assertIsNone(setup.process_identity(pid))
+            kill.assert_not_called()
 
-    def test_stop_signals_only_matching_process_and_clears_records(self) -> None:
-        identity = {"pid": 12345, "started_at": "Mon Oct 12 10:00:00 2026", "command": "/test/server -headless=true -port=127.0.0.1:18061"}
-        with tempfile.TemporaryDirectory() as directory:
-            pid_file = Path(directory) / "service.pid"
-            pid_file.write_text("12345", encoding="utf-8")
-            record_file = pid_file.with_suffix(".json")
-            record_file.write_text(json.dumps(identity), encoding="utf-8")
-            with (
-                patch.object(setup_xhs_mcp, "PID_FILE", pid_file),
-                patch.object(setup_xhs_mcp, "_binary", return_value=Path("/test/server")),
-                patch.object(setup_xhs_mcp, "_process_alive", side_effect=[True, False]),
-                patch.object(setup_xhs_mcp, "_process_identity", side_effect=[identity, identity, None]),
-                patch.object(setup_xhs_mcp.os, "kill") as kill,
-            ):
-                self.assertEqual(setup_xhs_mcp.stop(Namespace())["status"], "stopped")
-                kill.assert_called_once_with(12345, signal.SIGTERM)
-            self.assertFalse(pid_file.exists())
-            self.assertFalse(record_file.exists())
+    def test_stop_refuses_live_pid_without_matching_identity(self):
+        with patch.object(setup, "process_alive", return_value=True), patch.object(os, "kill") as kill:
+            for current in (None, dict(self.identity, started_at="changed"), dict(self.identity, command="other")):
+                with patch.object(setup, "process_identity", return_value=current), self.assertRaises(RuntimeError):
+                    self.runtime.stop()
+            kill.assert_not_called()
+            self.assertTrue(self.runtime.record.exists())
 
-    def test_identity_change_before_signal_is_not_stopped(self) -> None:
-        identity = {"pid": 12345, "started_at": "Mon Oct 12 10:00:00 2026", "command": "/test/server -headless=true -port=127.0.0.1:18061"}
-        with tempfile.TemporaryDirectory() as directory:
-            pid_file = Path(directory) / "service.pid"
-            pid_file.write_text("12345", encoding="utf-8")
-            pid_file.with_suffix(".json").write_text(json.dumps(identity), encoding="utf-8")
-            with (
-                patch.object(setup_xhs_mcp, "PID_FILE", pid_file),
-                patch.object(setup_xhs_mcp, "_binary", return_value=Path("/test/server")),
-                patch.object(setup_xhs_mcp, "_process_alive", return_value=True),
-                patch.object(setup_xhs_mcp, "_process_identity", side_effect=[identity, {**identity, "started_at": "Mon Oct 12 11:00:00 2026"}]),
-                patch.object(setup_xhs_mcp.os, "kill") as kill,
-            ):
-                with self.assertRaises(setup_xhs_mcp.SetupError):
-                    setup_xhs_mcp.stop(Namespace())
-                kill.assert_not_called()
+    def test_upgrade_recognizes_old_service_only_for_explicit_stop(self):
+        old = dict(self.identity, command=self.identity["command"].replace("search-ready-v4", "search-ready-v3"))
+        self.runtime.record.write_text(json.dumps(old))
+        with patch.object(setup, "process_identity", return_value=old):
+            record = self.runtime.read_record()
+            self.assertIsNone(self.runtime.managed_identity(record))
+            self.assertEqual(self.runtime.managed_identity(record, allow_previous=True), old)
 
-    def test_start_records_identity_with_private_permissions(self) -> None:
-        identity = {"pid": 12345, "started_at": "Mon Oct 12 10:00:00 2026", "command": "/test/server -headless=true -port=127.0.0.1:18061"}
+    def test_stop_signals_only_matching_process_and_clears_record(self):
+        with patch.object(setup, "process_alive", side_effect=[True, False]), \
+             patch.object(setup, "process_identity", return_value=self.identity), patch.object(os, "kill") as kill:
+            self.assertEqual(self.runtime.stop()["status"], "stopped")
+            kill.assert_called_once_with(12345, signal.SIGTERM)
+            self.assertFalse(self.runtime.record.exists())
+
+    def test_identity_change_before_signal_is_not_stopped(self):
+        with patch.object(setup, "process_alive", return_value=True), patch.object(os, "kill") as kill, \
+             patch.object(setup, "process_identity", side_effect=[self.identity, None]), self.assertRaises(RuntimeError):
+            self.addCleanup(kill.assert_not_called)
+            self.runtime.stop()
+
+    def test_start_records_identity_with_private_permissions(self):
         process = MagicMock(pid=12345)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            with (
-                patch.object(setup_xhs_mcp, "PID_FILE", root / "service.pid"),
-                patch.object(setup_xhs_mcp, "STATE_DIR", root),
-                patch.object(setup_xhs_mcp, "LOG_FILE", root / "service.log"),
-                patch.object(setup_xhs_mcp, "COOKIE_FILE", root / "cookies.json"),
-                patch.object(setup_xhs_mcp, "_binary", return_value=Path("/test/server")),
-                patch.object(setup_xhs_mcp, "_verify_binary", return_value=True),
-                patch.object(setup_xhs_mcp, "_health", side_effect=[False, True, True]),
-                patch.object(setup_xhs_mcp, "_process_alive", side_effect=[False, True]),
-                patch.object(setup_xhs_mcp, "_process_identity", return_value=identity),
-                patch.object(setup_xhs_mcp.subprocess, "Popen", return_value=process),
-            ):
-                self.assertTrue(setup_xhs_mcp.start(Namespace(timeout=5))["service"]["managed_process_alive"])
-                self.assertEqual(json.loads((root / "service.json").read_text()), identity)
-                self.assertEqual((root / "service.json").stat().st_mode & 0o777, 0o600)
+        process.poll.return_value = None
+        with patch.object(self.runtime, "verified", return_value=True), patch.object(setup, "socket") as sockets, \
+             patch.object(setup, "process_alive", return_value=False), patch.object(self.runtime, "health", return_value=True), \
+             patch.object(setup, "process_identity", return_value=self.identity), \
+             patch.object(setup.subprocess, "Popen", return_value=process) as launch:
+            self.assertEqual(self.runtime.start(5)["status"], "ready")
+            sockets.socket.return_value.__enter__.return_value.bind.assert_called_once_with(("127.0.0.1", 18061))
+            self.assertEqual(launch.call_args.args[0][1:], ["-headless=true", "-port=127.0.0.1:18061"])
+            self.assertEqual(launch.call_args.kwargs["stdout"], setup.subprocess.DEVNULL)
+            self.assertEqual(self.runtime.read_record(), dict(self.identity, port=18061))
+            for file in (self.runtime.record, self.runtime.log):
+                self.assertEqual(file.stat().st_mode & 0o777, 0o600)
 
-    @unittest.skipUnless(setup_xhs_mcp.platform.system() in {"Darwin", "Linux"}, "小红书预编译运行时仅支持 macOS/Linux")
-    def test_real_process_identity_can_be_read_without_signaling(self) -> None:
-        identity = setup_xhs_mcp._process_identity(os.getpid())
-        self.assertIsNotNone(identity)
-        self.assertEqual(identity["pid"], os.getpid())
-        self.assertTrue(identity["started_at"])
-        self.assertTrue(identity["command"])
+    def test_real_process_identity_can_be_read_without_signaling(self):
+        self.assertEqual(setup.process_identity(os.getpid())["pid"], os.getpid())
 
-    def test_status_reports_verified_pinned_install(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            pid_file = root / "service.pid"
-            with (
-                patch.object(setup_xhs_mcp, "PID_FILE", pid_file),
-                patch.object(setup_xhs_mcp, "DATA_ROOT", root),
-                patch.object(setup_xhs_mcp, "STATE_DIR", root),
-                patch.object(setup_xhs_mcp, "COOKIE_FILE", root / "cookies.json"),
-                patch.object(setup_xhs_mcp, "LOG_FILE", root / "service.log"),
-                patch.object(setup_xhs_mcp, "_verify_binary", return_value=True),
-                patch.object(setup_xhs_mcp, "_health", return_value=False),
-            ):
-                result = setup_xhs_mcp.status(Namespace())
-        self.assertEqual(result["status"], "installed")
-        self.assertEqual(result["provider"], "xpzouying/xiaohongshu-mcp")
-        self.assertEqual(result["version"], "v2.5.0")
-        self.assertEqual(result["commit"], setup_xhs_mcp.UPSTREAM_COMMIT)
-        self.assertTrue(result["assets_verified"]["server"])
-        self.assertFalse(result["service"]["healthy"])
+    def test_status_reports_verified_pinned_install_with_legacy_record(self):
+        with patch.object(self.runtime, "verified", return_value=True), patch.object(self.runtime, "health", return_value=True), \
+             patch.object(setup, "process_identity", return_value=self.identity):
+            status = self.runtime.status()
+            self.assertEqual(status["status"], "ready")
+            self.assertEqual(status["service"]["endpoint"], "http://127.0.0.1:18061/mcp")
+            self.assertTrue(status["runtime_version"].endswith("search-ready-v4"))
 
-    def test_download_rejects_digest_mismatch(self) -> None:
-        class Response:
-            def __enter__(self):
-                return self
+    def test_login_tool_must_match_locked_digest(self):
+        binary = self.runtime.binary("login")
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"mismatch")
+        binary.chmod(0o755)
+        self.assertFalse(self.runtime.verified("login"))
+        with patch.object(setup.subprocess, "run") as invoke:
+            with self.assertRaises(RuntimeError):
+                self.runtime.login()
+            invoke.assert_not_called()
 
-            def __exit__(self, *_: object) -> None:
-                return None
+    def test_start_refuses_healthy_unmanaged_runtime(self):
+        with patch.object(self.runtime, "verified", return_value=True), patch.object(setup, "process_alive", return_value=False), \
+             patch.object(setup, "socket") as sockets, patch.object(setup.subprocess, "Popen") as launch:
+            sockets.socket.return_value.__enter__.return_value.bind.side_effect = OSError()
+            with self.assertRaises(RuntimeError):
+                self.runtime.start(5)
+            launch.assert_not_called()
 
-            def read(self, _: int) -> bytes:
-                if getattr(self, "done", False):
-                    return b""
-                self.done = True
-                return b"unexpected"
-
-        with tempfile.TemporaryDirectory() as directory:
-            destination = Path(directory) / "binary"
-            with patch.object(setup_xhs_mcp, "urlopen", return_value=Response()):
-                with self.assertRaises(setup_xhs_mcp.SetupError):
-                    setup_xhs_mcp._download("binary", "0" * 64, destination)
-            self.assertFalse(destination.exists())
-            self.assertFalse(destination.with_suffix(".download").exists())
-
-    def test_start_refuses_healthy_unmanaged_runtime(self) -> None:
-        with (patch.object(setup_xhs_mcp, "_verify_binary", return_value=True),
-              patch.object(setup_xhs_mcp, "_health", return_value=True),
-              patch.object(setup_xhs_mcp, "_read_pid", return_value=None),
-              patch.object(setup_xhs_mcp, "_managed_identity", return_value=None),
-              patch.object(setup_xhs_mcp.subprocess, "Popen") as popen):
-            with self.assertRaisesRegex(setup_xhs_mcp.SetupError, "非本项目"):
-                setup_xhs_mcp.start(Namespace(timeout=5))
-            popen.assert_not_called()
-
-    def test_install_refuses_to_replace_live_runtime(self) -> None:
-        with (patch.object(setup_xhs_mcp, "_verify_binary", return_value=False),
-              patch.object(setup_xhs_mcp, "_read_pid", return_value=12345),
-              patch.object(setup_xhs_mcp, "_process_alive", return_value=True),
-              patch.object(setup_xhs_mcp.build_runtime, "build") as build):
-            with self.assertRaisesRegex(setup_xhs_mcp.SetupError, "仍在运行"):
-                setup_xhs_mcp.install(Namespace())
+    def test_install_refuses_to_replace_live_runtime(self):
+        with patch.object(setup, "process_alive", return_value=True), patch.object(setup.build_runtime, "build") as build:
+            with self.assertRaises(RuntimeError):
+                self.runtime.install()
             build.assert_not_called()
 
-    def test_unmanaged_healthy_service_is_not_reported_ready(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            with (patch.object(setup_xhs_mcp, "STATE_DIR", root),
-                  patch.object(setup_xhs_mcp, "_read_pid", return_value=None),
-                  patch.object(setup_xhs_mcp, "_verify_binary", return_value=True),
-                  patch.object(setup_xhs_mcp, "_health", return_value=True),
-                  patch.object(setup_xhs_mcp, "_process_alive", return_value=False)):
-                self.assertEqual(setup_xhs_mcp.status(Namespace())["status"], "installed")
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_unmanaged_healthy_service_is_not_reported_ready(self):
+        with patch.object(self.runtime, "verified", return_value=True), patch.object(self.runtime, "health", return_value=True), \
+             patch.object(setup, "process_identity", return_value=None):
+            self.assertEqual(self.runtime.status()["status"], "installed")

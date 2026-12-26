@@ -23,8 +23,8 @@ class XhsRuntimeBuildTest(unittest.TestCase):
             binary.write_bytes(b"verified local build")
             manifest = binary.with_suffix(".build.json")
             self.assertFalse(build.verified_build(binary))
-            manifest.write_text(json.dumps({"repair_fingerprint": build.repair_fingerprint(),
-                                            "binary_sha256": build.sha256(binary)}))
+            binary.chmod(0o755)
+            manifest.write_text(json.dumps(build.build_manifest(binary, build.load_lock())))
             self.assertTrue(build.verified_build(binary))
             binary.write_bytes(b"unexpected replacement")
             self.assertFalse(build.verified_build(binary))
@@ -66,7 +66,7 @@ class XhsRuntimeBuildTest(unittest.TestCase):
         lock = json.loads(build.LOCK.read_text())
         mcp = json.loads((ROOT / ".mcp.json").read_text())
         self.assertEqual(mcp["mcpServers"]["xiaohongshu-mcp"]["url"], lock["endpoint"])
-        self.assertEqual(lock["local_repair"]["version"], "search-ready-v1")
+        self.assertEqual(lock["local_repair"]["version"], "search-ready-v4")
         self.assertIn("waitSearchReady", (build.SKILL_ROOT / lock["local_repair"]["patch"]).read_text())
 
 

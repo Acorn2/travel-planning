@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "skills" / "travel-planning" / "scripts" / "research_workspace.py"
@@ -72,6 +73,131 @@ class ResearchWorkspaceTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
+
+    def test_cli_constraints_reach_research_assignments_and_final_checks(self):
+        from lib.travel_needs import check_personalization
+
+        args = research_workspace.build_parser().parse_args([
+            "init", "--root", str(self.root), "--trip-id", "mixed", "--destination", "苏州",
+            "--travelers", "两人", "--date-range", "2027-06-01", "--preferences", "慢节奏",
+            "--constraints", "中午必须休息", "--constraints", "晚上八点前回酒店",
+        ])
+        created = research_workspace.init_workspace(args)
+        goals = created["research_priorities"]["goals"]
+        self.assertEqual(set(goals), {"preference-1", "constraint-1", "constraint-2"})
+        self.assertEqual(goals["constraint-1"]["questions"], ["中午必须休息"])
+        self.assertEqual(goals["constraint-2"]["basis"], "schedule")
+        root = Path(created["workspace"])
+        write_json(root / "route.json", {"id": "day", "cities": ["苏州"]})
+        request = Namespace(workspace=str(root), route_file=str(root / "route.json"))
+        research_workspace.select_route(request)
+        for task in research_workspace.assign_default(request)["assignments"]:
+            self.assertEqual(task["research_priorities"]["goals"], goals)
+        with self.assertRaisesRegex(ValueError, "逐项回应"):
+            check_personalization({"days": [], "planning": {"need_checks": {"preference-1": {}}}}, root)
+
+    def test_structured_needs_preserved_when_combined_with_plain_constraints(self):
+        explicit = {"id": "constraint-1", "kind": "constraint", "text": "不自驾",
+                    "rule": "no_driving", "research": {"basis": "route"}}
+        brief = self.root / "mixed.json"
+        write_json(brief, {"travel_needs": [explicit], "constraints": ["不自驾", "必须有电梯"]})
+        args = research_workspace.build_parser().parse_args([
+            "init", "--root", str(self.root), "--trip-id", "mixed", "--destination", "苏州",
+            "--travelers", "两人", "--date-range", "2027-06-01", "--brief-file", str(brief),
+            "--constraints", " 不自驾 ", "--constraints", "按时午休",
+        ])
+        root = Path(research_workspace.init_workspace(args)["workspace"])
+        needs = research_workspace.read_json(root / "brief.json")["travel_needs"]
+        self.assertEqual(needs[0], explicit)
+        self.assertEqual([n["text"] for n in needs], ["不自驾", "必须有电梯", "按时午休"])
+        self.assertEqual(len({n["id"] for n in needs}), 3)
+
+    def change_route(self):
+        route = self.root / "new.json"
+        write_json(route, {"id": "second", "cities": ["杭州", "绍兴"]})
+        research_workspace.select_route(Namespace(workspace=str(self.workspace), route_file=str(route)))
+
+    def test_refresh_archives_old_work_and_rejects_stale_submission(self):
+        args = Namespace(workspace=str(self.workspace), allow_partial=True)
+        tasks = research_workspace.assign_default(args)["assignments"]
+
+        def submit(task):
+            result = self.root / "submission.json"
+            write_json(result, {"schema_version": task["result_schema_version"],
+                                "template_version": task["template_version"], "template_digest": task["template_digest"],
+                                "input_revision": task["input_revision"], "entities": {}, "shared_entities": [],
+                                "event_bindings": [], "constraints": [], "unresolved": [], "source_ids": []})
+            research_workspace.submit(Namespace(workspace=args.workspace, task_id=task["task_id"],
+                                                result_file=str(result), sources_file=None))
+
+        submit(tasks[0])
+        research_workspace.merge(args)
+        for folder in ("evidence", "snapshots"):
+            path = self.workspace / folder / "attractions"
+            path.mkdir(exist_ok=True)
+            write_json(path / "old.json", {"old": True})
+        self.change_route()
+        result = research_workspace.assign_default(args)
+        archive = self.workspace / result["archive"]
+        for name in ("results/attractions.json", "sources/attractions.jsonl", "evidence/attractions/old.json",
+                     "snapshots/attractions/old.json", "state/research.json", "state/archive.json",
+                     "state/sources.json", "state/source-snapshots.json"):
+            self.assertTrue((archive / name).is_file(), name)
+            self.assertFalse((self.workspace / name).exists(), name)
+        self.assertEqual(research_workspace.read_json(archive / "assignments/attractions.json"), tasks[0])
+        self.assertEqual(research_workspace.collect_status(self.workspace)["pending_count"], 3)
+        with self.assertRaisesRegex(research_workspace.WorkspaceError, "input_revision"):
+            submit(tasks[0])
+        for task in result["assignments"]:
+            submit(task)
+        self.assertFalse(research_workspace.merge(args)["partial"])
+        self.assertEqual(result["assignments"], research_workspace.assign_default(args)["assignments"])
+
+    def test_refresh_preserves_custom_work_and_rolls_back_failed_writes(self):
+        args = Namespace(workspace=str(self.workspace))
+        tasks = research_workspace.assign_default(args)["assignments"]
+        self.change_route()
+        original_write = research_workspace.write_json
+
+        def fail_second_write(path, payload):
+            if path.name == "food-community.json":
+                raise OSError("disk full")
+            original_write(path, payload)
+
+        with patch.object(research_workspace, "write_json", side_effect=fail_second_write):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                research_workspace.assign_default(args)
+        paths = [self.workspace / "assignments" / (t["task_id"] + ".json") for t in tasks]
+        self.assertEqual([research_workspace.read_json(p) for p in paths], tasks)
+        write_json(paths[-1], dict(tasks[-1], instructions="自定义分工"))
+        with self.assertRaisesRegex(research_workspace.WorkspaceError, "自定义任务"):
+            research_workspace.assign_default(args)
+        self.assertEqual(research_workspace.read_json(paths[0]), tasks[0])
+
+    def test_repeat_selection_is_stable_and_edited_template_is_protected(self):
+        args = Namespace(workspace=str(self.workspace), route_file=str(self.root / "route.json"))
+        tasks = research_workspace.assign_default(args)["assignments"]
+        with patch.object(research_workspace, "now", return_value="2027-01-01T00:00:00"):
+            research_workspace.select_route(args)
+        self.assertEqual(research_workspace.assign_default(args)["assignments"], tasks)
+        template = self.workspace / tasks[-1]["result_template"]
+        write_json(template, {"custom": True})
+        self.change_route()
+        with self.assertRaisesRegex(research_workspace.WorkspaceError, "模板"):
+            research_workspace.assign_default(args)
+        self.assertEqual(research_workspace.read_json(template), {"custom": True})
+        self.assertFalse((self.workspace / "state/assignment-history").exists())
+
+    def test_default_assignments_receive_derived_research_plan(self):
+        args = Namespace(workspace=str(self.workspace))
+        assignments = research_workspace.assign_default(args)["assignments"]
+        for assignment in assignments:
+            priorities = assignment["research_priorities"]
+            self.assertTrue(priorities["try_xhs"])
+            goal = priorities["goals"]["preference-1"]
+            self.assertIn("人文", goal["questions"][0])
+            self.assertEqual(goal["depth"], "detailed")
+        self.assertEqual(assignments, research_workspace.assign_default(args)["assignments"])
 
     def test_route_selection_requires_explicit_cities_without_overwriting_previous_route(self) -> None:
         previous = (self.workspace / "selected-route.json").read_bytes()

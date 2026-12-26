@@ -29,7 +29,11 @@ body.travel-notebook{background:var(--paper);color:var(--ink);font-size:1rem;bac
 .travel-notebook .hero-scroll-note{font-size:.8125rem;margin-top:1.2rem}
 .travel-notebook .trip-toolbar{margin-top:.25rem;position:relative}
 .travel-notebook .view-switcher{width:100%;display:flex;background:var(--paper-light);border:1px solid #dad9c6;border-radius:.75rem;padding:.25rem;gap:.1rem}
-.travel-notebook .view-switcher a,.travel-notebook .view-switcher label{flex:1;min-height:44px;padding:.7rem .3rem;font-size:.8125rem;white-space:nowrap;border-radius:.5rem;text-align:center;display:flex;align-items:center;justify-content:center}
+.travel-notebook .view-switcher a,.travel-notebook .view-switcher label{flex:auto;min-height:44px;padding:.7rem .3rem;font-size:.8125rem;white-space:nowrap;border-radius:.5rem;text-align:center;display:flex;align-items:center;justify-content:center}
+@media(max-width:359px){
+ .travel-notebook .view-switcher:not([data-fallback-view-switcher]),
+ html:not([data-itinerary-enhanced="true"]) .travel-notebook .view-switcher{display:grid;grid-template-columns:1fr 1fr;width:100%}
+}
 .travel-notebook main{padding:1rem 1rem 3rem}
 .notebook-section{margin:2.5rem 0 3.5rem}
 .notebook-section-head{display:flex;align-items:end;justify-content:space-between;gap:1.25rem;margin-bottom:1.5rem}
@@ -182,4 +186,128 @@ body.travel-notebook{background:var(--paper);color:var(--ink);font-size:1rem;bac
  .travel-notebook .handbook-day{grid-template-columns:64px minmax(0,1fr);gap:1.25rem}
  .travel-notebook .handbook-day-number{font-size:3rem}
  .travel-notebook .preparation-list .event-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+
+/* The guide and the schedule share a notebook but have different reading orders. */
+.destination-guide{margin:2rem 0 3.4rem;overflow-wrap:anywhere}
+.destination-guide h2{font:700 clamp(1.65rem,3.2vw,2.5rem)/1.4 "Songti SC","STSong",serif;letter-spacing:.025em;margin:0;text-wrap:balance}
+.guide-intro{max-width:51em;font-size:1rem;line-height:1.9;margin:.75rem 0 1.5rem;color:var(--pencil)}
+.guide-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,26rem),1fr));gap:1.15rem}
+.guide-option{--edge:#995134;display:flex;flex-direction:column;position:relative;min-width:0;padding:1.35rem clamp(1.1rem,3vw,2.1rem) 1rem;border:1px solid #dcd6bf;border-radius:.4rem 1.75rem .4rem .4rem;background:linear-gradient(153deg,#f5e6cd 0%,#fffcf5 46%);box-shadow:0 .25rem .75rem #6957390d;scroll-margin-top:2rem}
+.guide-option.guide-chosen{--edge:#275c52;background:linear-gradient(153deg,#e0ebdc 0%,#fffdf7 46%)}
+.guide-option header{display:flex;align-items:center;justify-content:space-between;color:var(--edge);font-size:.85rem;font-weight:600;letter-spacing:.09em}
+.guide-index{font:italic 1.85rem/1.1 Georgia,serif}
+.guide-option h3{font:700 1.45rem/1.5 "Songti SC","STSong",serif;color:var(--ink);margin:.8rem 0 .35rem}
+.guide-option p{line-height:1.85;margin:0 0 .85rem;color:#384d46}
+.guide-fit b{color:var(--edge);margin-right:.55em;border-bottom:2px solid currentColor}
+.guide-option .guide-reason{padding-top:.8rem;border-top:1px dashed #c3c3ab}
+.guide-option footer{display:flex;align-items:center;flex-wrap:wrap;margin-top:auto;gap:0 .7rem}
+.guide-option details{margin-left:auto;color:var(--pencil);font-size:.875rem;max-width:100%}
+.guide-option details[open]{width:100%}
+.guide-option summary{cursor:pointer;line-height:2.75rem}
+.guide-option ul{margin:0 0 1rem;padding-left:1.1rem;line-height:1.8}
+.travel-notebook .guide-jump,.travel-notebook .guide-return{align-items:center;min-height:44px;font-weight:600;color:#24584e;cursor:pointer;text-underline-offset:.25em}
+.travel-notebook .guide-jump{padding:.45rem .9rem;border-radius:.5rem;color:#fffdf7;background:#28594f;text-decoration:none}
+.travel-notebook .guide-jump:hover{background:#174137}
+.travel-notebook .event{scroll-margin-top:6rem}
+.guide-option:focus-visible,.travel-notebook .event:focus-visible{outline:2px dashed var(--ink);outline-offset:4px}
+@media print{
+ html[data-print-edition="full"] #focus-view:has(.destination-guide){display:block!important}
+ html[data-print-edition="full"] #focus-view>:not(.destination-guide){display:none!important}
+ .destination-guide{margin:1rem 0;break-inside:avoid}
+ .guide-option{break-inside:avoid;box-shadow:none;background:white;padding:1rem}
+ .guide-option footer,.guide-jump,.guide-return{display:none!important}
+ .guide-options{grid-template-columns:1fr 1fr}
+}
+
+/* City reading guide. Keep the itinerary in the overview and daily tabs. */
+.atlas{--rule:#d7d3be;margin-top:1rem}
+.atlas .guide-intro{margin-bottom:.5rem}
+.atlas p,.atlas-route p{line-height:1.85;text-wrap:pretty}
+.atlas-season{color:#815038;margin:.6rem 0 0;font-size:.95rem}
+.atlas nav{display:flex;flex-wrap:wrap;gap:.25rem 1.4rem;border-block:1px solid var(--rule);margin-top:.6rem}
+.atlas nav a,.atlas summary,.atlas-copy>a{color:#275c52;font-size:.92rem;line-height:1.6;cursor:pointer;padding:.65rem 0;min-height:44px;text-underline-offset:.3em}
+.atlas nav a{text-decoration:none;font-weight:600}
+.atlas nav a:hover{text-decoration:underline}
+.atlas-copy>a{margin-right:1rem}
+.atlas-refs{font-size:.86rem;color:var(--pencil)}
+.atlas-refs summary{font-size:.85rem;color:var(--pencil)}
+.atlas-refs ul{margin:0 0 .8rem;padding-left:1.1rem;line-height:1.85}
+.atlas-section{margin:2rem 0 3.5rem;scroll-margin-top:1rem}
+.atlas h3{display:flex;align-items:baseline;gap:.85rem;font:700 clamp(1.35rem,2.3vw,1.85rem)/1.5 "Songti SC","STSong",serif;margin:0 0 1.1rem;color:var(--ink);text-wrap:balance}
+.atlas h3 span{flex:none;color:var(--rust);font:italic 1.5rem Georgia,serif}
+.atlas-grid{display:grid;gap:1.35rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr))}
+.atlas-item{min-width:0;display:flex;flex-direction:column;scroll-margin-top:1rem;border-top:2px solid #b5bd9e}
+.atlas-copy{display:flex;flex-direction:column;flex:1;padding:1rem .2rem 0}
+.atlas h4{font:700 1.38rem/1.55 "Songti SC","STSong",serif;margin:.4rem 0 .65rem;color:var(--ink)}
+.atlas-copy p{margin:0 0 .55rem}
+.atlas-status{color:#905035;font-size:.82rem;font-weight:650;letter-spacing:.045em}
+.is-planned .atlas-status{color:#286354}
+.atlas-fit{color:#285b4c;font-weight:600}
+.atlas-choice{color:#535847;font-size:.96rem}
+.atlas-detail{border-top:1px dashed var(--rule);margin:.35rem 0}
+.atlas-detail p,.atlas-warning{font-size:.94rem;line-height:1.85}
+.atlas-warning{border-left:3px solid #bb7750;padding:.5rem .9rem;background:#faf0de;color:#73432a}
+.atlas-actions{display:flex;align-items:center;flex-wrap:wrap;margin-top:auto;padding-top:.25rem;gap:0 1rem}
+.atlas-actions .atlas-refs[open]{width:100%}
+.atlas-highlight .atlas-item,.atlas-dining .atlas-item,.atlas-restaurant .atlas-item{border:1px solid var(--rule);border-radius:.35rem 1.4rem .35rem .35rem;background:#fffdf7;box-shadow:0 .28rem .65rem #625a4210}
+.atlas-highlight .atlas-copy,.atlas-dining .atlas-copy,.atlas-restaurant .atlas-copy{padding:1.25rem clamp(1rem,2vw,1.75rem) 1rem}
+.atlas-highlight .atlas-grid,.atlas-dining .atlas-grid,.atlas-restaurant .atlas-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,25rem),1fr))}
+.atlas-photo{margin:.6rem .6rem 0;position:relative}
+.atlas-photo :is(svg,img){display:block;width:100%;height:auto;aspect-ratio:2.45;object-fit:cover;border-radius:.15rem 1rem .15rem .15rem}
+.atlas-photo figcaption,.atlas-food figcaption{font-size:.75rem;color:#595e4b;line-height:1.6}
+.atlas-photo figcaption{position:absolute;bottom:.35rem;right:.35rem;padding:.12rem .45rem;background:#fffdf7e6;border-radius:.2rem}
+.atlas-food{margin:0 auto 1.2rem;max-width:28rem}
+.atlas-food :is(svg,img){display:block;width:100%;height:auto}
+.atlas-flavor .atlas-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,17rem),1fr))}
+.atlas-route{padding:1rem 1.3rem;background:#e8ebdb;border-left:3px solid #547462;margin:1.2rem 0}
+.atlas-route p{margin:.3rem 0}
+.travel-notebook .trip-choice{padding:.65rem .9rem;border-left:3px solid #658475;background:#edf1e6;color:#314d42;line-height:1.75;overflow-wrap:anywhere}
+.trip-choice b{margin-right:.8em;color:#1f5c51}
+@media screen and (min-width:960px){
+ .atlas-highlight .atlas-item:only-child:has(.atlas-photo){display:grid;grid-template-columns:43% 1fr;align-items:center}
+ .atlas-highlight .atlas-item:only-child .atlas-photo :is(svg,img){aspect-ratio:1.3}
+ .atlas-flavor .atlas-layout:has(.atlas-food){display:grid;grid-template-columns:32% 1fr;gap:2rem;align-items:start}
+ .atlas-food{position:sticky;top:1rem}
+}
+@media print{
+ .destination-guide.atlas{break-inside:auto;margin:0}
+ .atlas .atlas-photo,.atlas .atlas-food,.atlas nav,.atlas .atlas-actions,.atlas .atlas-refs,.atlas-detail summary{display:none!important}
+ .atlas h3,.atlas h2{break-after:avoid}
+ .atlas .atlas-section{margin:1rem 0}
+ .atlas .atlas-grid{display:block}
+ .atlas .atlas-item{display:block;break-inside:avoid;box-shadow:none;border:0;border-top:1px solid #ccc}
+ .atlas .atlas-copy{display:block;padding:.6rem}
+ .atlas .atlas-copy p,.atlas .guide-intro{font-size:10pt;line-height:1.5;margin:.3rem 0}
+ .atlas h4{font-size:13pt;margin:.3rem 0}
+}
+
+/* The same ledger and departure notes are readable in the static notebook. */
+.trip-ledger,.day-check,.task-assignment{overflow-wrap:anywhere;line-height:1.7;color:#304b44}
+.trip-ledger{margin:1.4rem 0 2rem;padding:clamp(1rem,3vw,2rem);background:#fffaf1;border:1px solid #ddd4ba;border-radius:5px;box-shadow:0 5px 13px #493a1d0a}
+.trip-ledger h3{font-size:clamp(1.2rem,2vw,1.6rem);line-height:1.5;margin:.65rem 0;color:#16483e}
+.trip-ledger p,.task-assignment p{margin:.35rem 0}
+.ledger-sums{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(7.75rem,100%),1fr));gap:.6rem;border-block:1px dashed #bcae90;padding:1rem 0}
+.ledger-sums dt,.trip-ledger small{font-size:.85em;color:#635d4f}
+.ledger-sums dd{margin:0;font-size:1.2em;font-weight:bold;font-variant-numeric:tabular-nums}
+.trip-ledger summary{color:#235b50;font-weight:600;cursor:pointer;padding-top:.7rem}
+.trip-ledger ul{list-style:none;padding:0;margin:0}
+.trip-ledger li{display:flex;justify-content:space-between;gap:.6em;padding:.8rem 0;border-bottom:1px dotted #cec6af;break-inside:avoid}
+.trip-ledger li strong{color:#934c27;text-align:right;flex:none;white-space:nowrap}
+.trip-ledger li :is(span,small){display:block}
+.day-check,.task-assignment{background:#edf1e6;border-left:3px solid #678675;margin:.7rem 0 1.2rem;padding:.8em 1em}
+.day-check ul{margin:.4em 0 0;padding-left:1.25em}
+.day-check li+li{margin-top:.4em}
+@media(max-width:480px){
+ .ledger-sums{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .trip-ledger li{display:block}
+ .trip-ledger li strong{white-space:normal}
+}
+@media print{
+ html[data-print-edition="full"] #overview-view:has(.trip-ledger){display:block!important;margin:0}
+ html[data-print-edition="full"] #overview-view:has(.trip-ledger)>:not(.trip-ledger){display:none!important}
+ .trip-ledger{box-shadow:none;padding:1em;break-inside:auto}
+ .day-check,.task-assignment,.trip-ledger{font-size:9pt;line-height:1.45}
+ .day-check,.task-assignment{break-inside:avoid}
+ .ledger-sums{grid-template-columns:repeat(5,1fr)}
 }

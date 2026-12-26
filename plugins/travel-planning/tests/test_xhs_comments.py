@@ -52,13 +52,13 @@ class XhsCommentsTest(unittest.TestCase):
         payload, args = self.detail()
         self.assertEqual(args["load_all_comments"], True)
         self.assertEqual(args["click_more_replies"], True)
-        self.assertEqual(args["limit"], 20)
-        self.assertEqual(args["reply_limit"], 50)
+        self.assertEqual(args["limit"], 25)
+        self.assertEqual(args["reply_limit"], 30)
         analysis = payload["comment_analysis"]
         self.assertEqual(analysis["top_level_count"], 2)
         self.assertEqual(analysis["reply_count"], 2)
         self.assertEqual(analysis["input_count"], 4)
-        self.assertEqual(payload["comment_collection"]["reported_total"], "99")
+        self.assertEqual(payload["comment_collection"]["reported_total"], 99)
         self.assertTrue(payload["comment_collection"]["has_more"])
         self.assertNotIn("private-test-token", json.dumps(payload))
 
@@ -114,7 +114,7 @@ class XhsCommentsTest(unittest.TestCase):
 
     def test_unknown_reply_shapes_fail_instead_of_becoming_zero(self):
         for field in ("subComments", "sub_comments", "replies", "replyList"):
-            for value in ({"unexpected": []}, {"list": None}, "", "invalid", 0, False, [None]):
+            for value in ({"unexpected": []}, {"list": None}, {"list": []}, "invalid", 0, False, [None]):
                 raw = upstream_response()
                 comment = raw["data"]["comments"]["list"][0]
                 comment.pop("subComments")
@@ -123,23 +123,22 @@ class XhsCommentsTest(unittest.TestCase):
                     self.detail(raw)
 
     def test_valid_empty_or_unloaded_replies_preserve_coverage_gap(self):
-        for value in (None, [], {"list": []}):
+        for value in (None, [], ""):
             raw = upstream_response()
             raw["data"]["comments"]["list"][0]["subComments"] = value
             with self.subTest(value=value):
                 payload, _ = self.detail(raw)
                 self.assertEqual(payload["comment_analysis"]["reply_count"], 0)
-                self.assertEqual(payload["comment_collection"]["unexpanded_reply_threads"], 1)
+                self.assertEqual(payload["comment_collection"]["unexpanded_reply_threads"], 2)
         raw["data"]["comments"]["list"][0]["subCommentCount"] = "0"
-        self.assertEqual(self.detail(raw)[0]["comment_collection"]["unexpanded_reply_threads"], 0)
+        self.assertEqual(self.detail(raw)[0]["comment_collection"]["unexpanded_reply_threads"], 1)
 
-    def test_explicit_no_replies_does_not_parse_unrequested_reply_container(self):
-        raw = upstream_response()
-        raw["data"]["comments"]["list"][0]["subComments"] = {"unknown": []}
-        args = sources.build_parser().parse_args(["xhs-detail", "--note-id", "note1", "--no-replies"])
-        payload, _ = self.detail(raw, args)
-        self.assertFalse(payload["comment_collection"]["include_replies"])
-        self.assertEqual(payload["comment_collection"]["unexpanded_reply_threads"], 1)
+    def test_unsupported_legacy_detail_modes_never_contact_service(self):
+        with patch.object(sources, "xhs_mcp_call") as request:
+            for option, value in (("include_replies", False), ("all_comments", False), ("scroll_speed", "slow")):
+                with self.assertRaises(sources.SourceError):
+                    sources.xhs_detail(Namespace(note_id="note1", **{option: value}))
+            request.assert_not_called()
 
     def test_bad_replies_stop_sampling_without_archiving_fake_zero(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -163,13 +162,13 @@ class XhsCommentsTest(unittest.TestCase):
             self.assertEqual(call.call_count, 1)
             self.assertEqual(list(root.glob("evidence/*/xhs-comments/*.json")), [])
 
-    def test_sample_mode_and_hot_thread_threshold_are_explicit(self):
-        args = sources.build_parser().parse_args(["xhs-detail", "--note-id", "note1", "--sample-comments"])
+    def test_comment_budget_and_hot_thread_threshold_are_explicit(self):
+        args = sources.build_parser().parse_args(["xhs-detail", "--note-id", "note1", "--comment-limit", "1"])
         payload, sent = self.detail(args=args)
-        self.assertFalse(sent["load_all_comments"])
-        self.assertNotIn("click_more_replies", sent)
-        self.assertEqual(payload["comment_analysis"]["reply_count"], 0)
-        self.assertEqual(payload["comment_collection"]["unexpanded_reply_threads"], 1)
+        self.assertTrue(sent["load_all_comments"])
+        self.assertTrue(sent["click_more_replies"])
+        self.assertEqual(payload["comment_collection"]["returned_top_level"], 1)
+        self.assertEqual(payload["comment_collection"]["truncated_comments"], 1)
         args = sources.build_parser().parse_args(["xhs-detail", "--note-id", "note1", "--reply-limit", "500"])
         self.assertEqual(self.detail(args=args)[1]["reply_limit"], 500)
 
@@ -406,7 +405,9 @@ class XhsCommentsTest(unittest.TestCase):
         reply = "位置说明。\n" * 100 + "最后纠正：这里指另一家分店。"
         raw["data"]["comments"]["list"][0]["content"] = comment
         raw["data"]["comments"]["list"][0]["subComments"][0]["content"] = reply
-        with tempfile.TemporaryDirectory() as temp, patch.object(sources, "cache_images", return_value=2):
+        raw["data"]["note"]["imageList"] = [{"urlDefault": f"https://sns.xhscdn.com/{i}"} for i in range(2)]
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+                sources, "xhs_mcp_token_cache_path", return_value=Path(temp) / "runtime/tokens.json"):
             root = Path(temp)
             payload, capture = self.capture(root, raw=raw)
             with patch.object(sources, "xhs_mcp_call") as upstream:
@@ -451,7 +452,9 @@ class XhsCommentsTest(unittest.TestCase):
         raw["data"]["note"]["desc"] = ""
         raw["data"]["note"]["interactInfo"]["commentCount"] = "0"
         raw["data"]["comments"] = {"list": [], "hasMore": False}
-        with tempfile.TemporaryDirectory() as temp, patch.object(sources, "cache_images", return_value=2):
+        raw["data"]["note"]["imageList"] = [{"urlDefault": f"https://sns.xhscdn.com/{i}"} for i in range(2)]
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+                sources, "xhs_mcp_token_cache_path", return_value=Path(temp) / "runtime/tokens.json"):
             root = Path(temp)
             self.capture(root, raw=raw)
             packet = contract.review_packet(root)
@@ -465,7 +468,7 @@ class XhsCommentsTest(unittest.TestCase):
             self.assertNotIn("private-test-token", json.dumps(packet))
 
     def test_text_only_note_does_not_request_images(self):
-        with tempfile.TemporaryDirectory() as temp, patch.object(sources, "cache_images", return_value=0):
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             self.capture(root)
             packet = contract.review_packet(root)
@@ -615,6 +618,55 @@ class XhsCommentsTest(unittest.TestCase):
             packet = contract.review_packet(root)
             self.assertEqual(packet["status"], "context_unavailable")
             self.assertEqual(packet["analysis"]["input_count"], 4)
+
+    def test_v3_batch_receipts_save_and_resume(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write = sources.execution_log.write_json
+            write(root / "manifest.json", {"workspace_version": 1, "xhs_comment_research_version": 3,
+                                          "xhs_sample_profile": "standard"})
+            write(root / "brief.json", {"destination": "测试城"})
+            for scope in ("eat", "play"):
+                sources.xhs_search_contract.store_search(root, {
+                    "search_design": {"destination": "测试城", "scope": scope, "stage": "discovery"},
+                    "query": {"keyword": sources.xhs_search_contract.discovery_keyword("测试城", scope)},
+                    "checked_at": "2026-10-26T10:00:00Z", "search_status": "success",
+                    "candidate_note_ids": [f"{scope}-{i}" for i in range(6)]})
+            parser = sources.build_parser()
+            def args(command, *extra):
+                return parser.parse_args([command, "--workspace", str(root), *extra])
+            payload, _ = self.detail()
+            def detail(query):
+                value = deepcopy(payload)
+                value["note"].update(note_id=query.note_id, source_url="https://www.xiaohongshu.com/explore/" + query.note_id)
+                return value
+            with patch.object(sources, "xhs_detail", side_effect=detail) as read, patch.object(sources.time, "sleep"):
+                with self.assertRaises(sources.SourceError):
+                    sources.xhs_sample(args("xhs-sample", "--note-ids", "unknown"))
+                report = sources.xhs_sample(args("xhs-sample", "--note-ids", "play-4"))
+                self.assertEqual(read.call_args_list[0].args[0].note_id, "play-4")
+                self.assertEqual((report["processed_this_run"], report["target_total"], report["target_per_scope"]), (4, 8, 4))
+                captures = contract.latest_captures(root)
+                decisions = [{**{k: row[k] for k in ("note_id", "checked_at", "capture_id")},
+                              "review_status": "reviewed", "reason": "已核对评论", "insight_decisions": []}
+                             for row in captures.values()]
+                self.assertFalse(contract.review_is_complete(contract.load_reviews(root, decisions)[0]))
+                packets = sources.xhs_review(args("xhs-review", "--all-pending"))
+                self.assertEqual(len(packets["packets"]), 4)
+                write(root / "input.json", decisions)
+                sources.xhs_save_review(args("xhs-save-review", "--input", str(root / "input.json")))
+                self.assertTrue(all(contract.review_is_complete(row) for row in contract.load_reviews(root, [])))
+                self.assertEqual(sources.xhs_sample(args("xhs-sample"))["processed_this_run"], 4)
+
+    def test_checks_login_once_per_session_and_again_on_recovery(self):
+        with sources.xhs_availability.session(), patch.object(sources, "run_query", return_value={"status": "authenticated"}) as run:
+            sources.require_xhs_login(query_args=Namespace(refresh=True))
+            self.assertTrue(run.call_args.args[0].refresh)
+            sources.require_xhs_login(query_args=Namespace(refresh=True))
+            run.assert_called_once()
+            sources.require_xhs_login(query_args=Namespace(refresh=False), refresh=True)
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(run.call_args.args[0].refresh)
 
     def test_new_workspace_sampling_yields_for_review_before_next_read(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -775,7 +827,7 @@ class XhsCommentsTest(unittest.TestCase):
 
     def test_documented_review_schema_distinguishes_input_from_assembled_metadata(self):
         schema = json.loads((SCRIPTS.parent / "schemas/xhs-comment-review.schema.json").read_text())
-        guide = (SCRIPTS.parent / "references/xhs-comment-research.md").read_text()
+        guide = (SCRIPTS.parent / "references/xiaohongshu.md").read_text()
         examples = [json.loads(value) for value in re.findall(r"```json\n(.*?)\n```", guide, re.S)]
         example = next(value for value in examples if "note_id" in value)
         coverage = next(value["content_review"] for value in examples if "content_review" in value)

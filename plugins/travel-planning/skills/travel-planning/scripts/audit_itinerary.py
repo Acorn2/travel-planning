@@ -4,24 +4,24 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 
-RENDERER_PATH = Path(__file__).with_name("render_itinerary.py")
-SPEC = importlib.util.spec_from_file_location("render_itinerary", RENDERER_PATH)
-assert SPEC and SPEC.loader
-render_itinerary = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(render_itinerary)
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-COMMENT_SPEC = importlib.util.spec_from_file_location("xhs_comment_contract", Path(__file__).with_name("xhs_comment_contract.py"))
-assert COMMENT_SPEC and COMMENT_SPEC.loader
-xhs_comment_contract = importlib.util.module_from_spec(COMMENT_SPEC)
-COMMENT_SPEC.loader.exec_module(xhs_comment_contract)
+import render_itinerary
+from lib.render_validation import separate_transport_clocks
+from lib.travel_needs import check_personalization
+from lib.trip_execution import execution_review
+from copy import deepcopy
+
+import xhs_comment_contract
 
 REPORT_PHRASES = ("综合考虑", "总体而言", "值得一去", "丰富体验", "感受当地", "合理安排", "行程亮点")
 TRANSPORT_COVERAGE_SORTS = {2, 3, 4, 6, 7}
@@ -32,11 +32,7 @@ COMMUNITY_TARGET_TYPES = {
     "attraction", "restaurant", "lodging", "place", "transport_hub",
     "route_anchor", "transport_edge", "meal", "route", "weather", "trip",
 }
-COMMUNITY_RECHECK_KEYWORDS = (
-    "开放", "施工", "营业", "价格", "预约", "购票", "交通", "停车", "安全",
-    "open", "construction", "hours", "price", "reservation", "ticket",
-    "transport", "parking", "safety",
-)
+COMMUNITY_RECHECK_KEYWORDS = render_itinerary.research_evidence.COMMUNITY_RECHECK_KEYWORDS
 
 
 def minute_of(value: Any) -> int | None:
@@ -187,9 +183,9 @@ def audit_community_evidence(
             value = item.get(field)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 blocking.append(f"{prefix}.{field} 必须是非负整数")
-        if item.get("contradiction_count", 0) > 0 and item.get("community_confidence") != "low":
+        if type(item.get("contradiction_count")) is int and item["contradiction_count"] > 0 and item.get("community_confidence") != "low":
             blocking.append(f"{prefix}存在冲突但社区置信度不是 low")
-        if item.get("support_count", 0) <= 1 and item.get("community_confidence") != "low":
+        if type(item.get("support_count")) is int and item["support_count"] <= 1 and item.get("community_confidence") != "low":
             blocking.append(f"{prefix}只有单条证据但社区置信度不是 low")
         if not isinstance(item.get("needs_official_recheck"), bool):
             blocking.append(f"{prefix}.needs_official_recheck 必须是布尔值")
@@ -278,11 +274,74 @@ def audit_community_evidence(
     }
 
 
+def source_reference_issues(data: dict[str, Any]) -> list[str]:
+    sources = data.get("sources") or []
+    registry = {source["id"] for source in sources if isinstance(source, dict) and source.get("id")}
+    issues = []
+    for index, source in enumerate(sources):
+        try:
+            url = urlparse(str(source.get("url") or ""))
+            valid = url.scheme == "https" and bool(url.hostname)
+        except (AttributeError, ValueError):
+            valid = False
+        if not valid:
+            issues.append(f"$.sources[{index}].url 必须使用有效的 HTTPS 来源地址")
+
+    def visit(value, path):
+        if isinstance(value, list):
+            for index, child in enumerate(value):
+                visit(child, f"{path}[{index}]")
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                if key == "source_ids" and isinstance(child, list):
+                    for index, source_id in enumerate(child):
+                        if not isinstance(source_id, str) or source_id not in registry:
+                            issues.append(f"{path}.source_ids[{index}] 引用未登记来源：{source_id}")
+                else:
+                    visit(child, f"{path}.{key}")
+
+    visit(data.get("days"), "$.days")
+    visit(data.get("planning"), "$.planning")
+    return issues
+
+
+def diagnostic(data, message):
+    if message.startswith("$."):
+        return {"json_path": message.split()[0], "message": message, "suggestion": "核对该字段与已登记的 HTTPS 原始来源"}
+    for day_index, day in enumerate(data.get("days") or []):
+        if day.get("date") and day["date"] in message:
+            path = f"$.days[{day_index}].events"
+            for index, event in enumerate(day.get("events", [])):
+                if event.get("title") and f"“{event['title']}”" in message:
+                    path += f"[{index}]"
+                    break
+            return {"json_path": path, "message": message, "suggestion": "核对该日事件的时间、绑定和现场执行信息"}
+    for section, words, hint in [
+        ("planning.xhs_comment_reviews", ("评论", "回执"), "读取缺失分片并提交对应观察的审查结论"),
+        ("planning.xhs_search_records", ("采样", "开放发现"), "按已确认城市补齐发现与采样"),
+        ("planning.source_snapshots", ("快照", "报价"), "重新查询并绑定有效快照"),
+        ("sources", ("来源", "HTTPS"), "补登可访问的原始 HTTPS 页面"),
+        ("planning.meal_options", ("餐",), "核对餐窗、地址和事件引用"),
+    ]:
+        if any(word in message for word in words):
+            return {"json_path": "$." + section, "message": message, "suggestion": hint}
+    return {"json_path": "$", "message": message, "suggestion": "按错误中的字段检查计划或对应的研究集合"}
+
+
 def audit(data: dict[str, Any], workspace: Path | None = None) -> dict[str, Any]:
-    blocking: list[str] = []
-    warnings: list[str] = []
+    blocking = source_reference_issues(data)
+    warnings = [f"{row['json_path']} 已规范为 {row['after']}"
+                for row in data.get("assembly_normalizations", []) if isinstance(row, dict) and {"json_path", "after"} <= row.keys()]
+    need_report = []
+    trip_report = None
     try:
+        if "execution" in (data.get("planning") or {}):
+            data = deepcopy(data)
+            trip_report = execution_review(data)
         render_itinerary.validate_data(data, workspace)
+        if (data.get("planning") or {}).get("need_checks"):
+            need_report = check_personalization(data, workspace)
+            warnings.extend(f"旅行需求 {n['id']}：{n['unknown']}" for n in need_report if n["status"] != "planned")
     except ValueError as error:
         blocking.append(str(error))
 
@@ -369,7 +428,15 @@ def audit(data: dict[str, Any], workspace: Path | None = None) -> dict[str, Any]
                 continue
             if previous_end is not None and start < previous_end:
                 blocking.append(f"{day_name} 事件“{event.get('title') or '未命名'}”与前一事件时间重叠或顺序倒置")
-            if end is not None and end < start:
+            candidate_id = event.get("route_id") if event.get("type") == "transport" else event.get("lodging_id") if event.get("type") == "lodging" else None
+            candidate = inventory_candidates.get(str(candidate_id or "")) or {}
+            # Overnight transport is checked against its arrival date by validate_schedule.
+            if separate_transport_clocks(event, candidate):
+                warnings.append(f"{day_name} 跨时区交通须按出发地和抵达地当地时间单独复核")
+                end = None
+            elif event.get("type") == "transport" and (event.get("end_date") or candidate.get("arrival_date") or day.get("date")) != day.get("date"):
+                end = 24 * 60
+            elif end is not None and end < start:
                 blocking.append(f"{day_name} 事件“{event.get('title') or '未命名'}”的 end_time 早于 time")
             timed_events.append((start, end if end is not None else start, event))
             previous_end = end if end is not None else start
@@ -386,8 +453,6 @@ def audit(data: dict[str, Any], workspace: Path | None = None) -> dict[str, Any]
                         f"{day_name} 餐饮事件“{event.get('title') or meal_id}”的事件时间超出 meal_option.time_window"
                     )
 
-            candidate_id = event.get("route_id") if event.get("type") == "transport" else event.get("lodging_id") if event.get("type") == "lodging" else None
-            candidate = inventory_candidates.get(str(candidate_id or "")) or {}
             for ref in candidate.get("inventory_refs") or []:
                 selected_inventory_refs.append((candidate, ref))
 
@@ -554,6 +619,7 @@ def audit(data: dict[str, Any], workspace: Path | None = None) -> dict[str, Any]
         "status": "pass" if not blocking else "fail",
         "blocking": blocking,
         "warnings": warnings,
+        "diagnostics": [diagnostic(data, msg) for msg in blocking],
         "restaurant_audit": {
             "meal_slot_count": len(meals),
             "used_meal_slot_count": len(used_meal_ids),
@@ -577,6 +643,8 @@ def audit(data: dict[str, Any], workspace: Path | None = None) -> dict[str, Any]
             "lodging_verification_issues": lodging_verification_issues,
         },
         "checked_event_ids": checked_event_ids,
+        "need_checks": need_report,
+        **({"execution": trip_report} if trip_report else {}),
         "checked_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
 

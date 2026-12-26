@@ -229,7 +229,7 @@ class XhsIntegrityTest(unittest.TestCase):
             root = Path(temp)
             old = [{'urlDefault': 'https://sns.xhscdn.com/old'}]
             xhs_images.cache_images(root, 'n', [{'urlDefault': 'https://sns.xhscdn.com/new'}])
-            with patch.object(xhs_images, 'fetch_image') as download, self.assertRaisesRegex(ValueError, '不一致'):
+            with patch.object(xhs_images.core, 'fetch_image') as download, self.assertRaisesRegex(ValueError, '不匹配'):
                 xhs_images.prepare_images(root, 'n', [1], expected_digest=xhs_images.images_digest(old))
             download.assert_not_called()
 

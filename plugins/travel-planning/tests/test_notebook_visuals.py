@@ -53,6 +53,7 @@ class NotebookVisualTest(unittest.TestCase):
         for count in (2, 7):
             data = self.example()
             data['trip']['destination'] = '测试目的地'
+            data['trip']['date_range'] = f'2026-10-17 — 2026-10-{16 + count:02d}'
             if count > len(data['days']):
                 data['days'].extend({'date': f'2026-10-{19 + i:02d}', 'theme': f'测试日期{i}', 'events': []}
                                     for i in range(count - len(data['days'])))

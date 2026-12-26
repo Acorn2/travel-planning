@@ -1,18 +1,16 @@
 --- a/xiaohongshu/search.go
 +++ b/xiaohongshu/search.go
-@@ -88,7 +88,7 @@
- }
- 
- func NewSearchAction(page *rod.Page) *SearchAction {
+@@ -5 +4,0 @@
+-	"encoding/json"
+@@ -13,2 +11,0 @@
+-	"github.com/sirupsen/logrus"
+-	"github.com/xpzouying/xiaohongshu-mcp/errors"
+@@ -87,0 +85 @@
++	FilterConfirmation string
+@@ -91 +89 @@
 -	pp := page.Timeout(60 * time.Second)
 +	pp := page.Timeout(90 * time.Second)
- 
- 	return &SearchAction{page: pp}
- }
-@@ -100,14 +100,15 @@
- 		return nil, err
- 	}
- 
+@@ -103,8 +101,8 @@
 -	// 注意 .Context(ctx) 会替换掉 NewSearchAction 里设的 60s deadline，必须在其后重新 Timeout，
 -	// 否则搜索页不 stable 时 MustWaitStable/MustWait 会永久挂起（无 deadline 可依赖）。
 -	page := s.page.Context(ctx).Timeout(60 * time.Second)
@@ -21,7 +19,6 @@
 -	page.MustNavigate(searchURL)
 -	page.MustWaitStable()
 -	page.MustWait(`() => window.__INITIAL_STATE__ !== undefined`)
-+	// Travel Planning repair: bound stages and wait for the query's rendered data.
 +	page := s.page.Context(ctx).Timeout(90 * time.Second)
 +	defer page.CancelTimeout()
 +	if err := navigateSearch(page, makeSearchURL(keyword)); err != nil {
@@ -30,15 +27,120 @@
 +	if err := waitSearchReady(page, keyword, 20*time.Second); err != nil {
 +		return nil, err
 +	}
- 	humanize.Delay(ctx, humanize.AfterNavigate)
- 
- 	if len(pending) > 0 {
-@@ -145,7 +146,7 @@
- 		    window.__INITIAL_STATE__.search &&
- 		    window.__INITIAL_STATE__.search.feeds) {
- 			const feeds = window.__INITIAL_STATE__.search.feeds;
+@@ -112,0 +111,2 @@
++	s.FilterConfirmation = "not_requested"
++	var confirmedIDs []string
+@@ -113,0 +114 @@
++		s.FilterConfirmation = "confirmed"
+@@ -115 +116,4 @@
+-		filterButton := page.MustElement(`div.filter`)
++		filterButton, err := waitSearchControl(page, keyword, "div.filter", 5*time.Second)
++		if err != nil {
++			return nil, err
++		}
+@@ -122,4 +126,3 @@
+-		page.MustWait(`() => document.querySelector('div.filter-panel') !== null`)
+-
+-		// 记下筛选前的结果，用来判断筛选后的数据什么时候到位
+-		before := readFeedIDs(page)
++		if _, err := waitSearchControl(page, keyword, "div.filter-panel", 5*time.Second); err != nil {
++			return nil, err
++		}
+@@ -131,0 +135,3 @@
++				if _, stateErr := readSearchPage(page, keyword, false); stateErr != nil {
++					return nil, stateErr
++				}
+@@ -134,0 +141,4 @@
++			before, err := readSearchPage(page, keyword, false)
++			if err != nil {
++				return nil, err
++			}
+@@ -138,39 +148,11 @@
+-		}
+-
+-		waitFeedsChanged(page, before, 15*time.Second)
+-	}
+-
+-	result := page.MustEval(`() => {
+-		if (window.__INITIAL_STATE__ &&
+-		    window.__INITIAL_STATE__.search &&
+-		    window.__INITIAL_STATE__.search.feeds) {
+-			const feeds = window.__INITIAL_STATE__.search.feeds;
 -			const feedsData = feeds.value !== undefined ? feeds.value : feeds._value;
-+			const feedsData = Array.isArray(feeds) ? feeds : (feeds.value !== undefined ? feeds.value : feeds._value);
- 			if (feedsData) {
- 				return JSON.stringify(feedsData);
- 			}
+-			if (feedsData) {
+-				return JSON.stringify(feedsData);
+-			}
+-		}
+-		return "";
+-	}`).String()
+-
+-	if result == "" {
+-		return nil, errors.ErrNoFeeds
+-	}
+-
+-	var feeds []Feed
+-	if err := json.Unmarshal([]byte(result), &feeds); err != nil {
+-		return nil, fmt.Errorf("failed to unmarshal feeds: %w", err)
+-	}
+-
+-	return onlyNotes(feeds), nil
+-}
+-
+-// feedIDsJS 读当前结果集的 id 列表，用来判断数据有没有换一批。
+-const feedIDsJS = `() => {
+-	const f = window.__INITIAL_STATE__?.search?.feeds;
+-	const v = f ? (f.value !== undefined ? f.value : f._value) : null;
+-	return v ? v.map(x => x.id).join(",") : "";
+-}`
+-
+-func readFeedIDs(page *rod.Page) string {
+-	res, err := page.Eval(feedIDsJS)
++			confirmedIDs, err = waitFeedsChanged(page, keyword, before, 15*time.Second)
++			if err != nil {
++				return nil, err
++			}
++			if confirmedIDs == nil {
++				s.FilterConfirmation = "unconfirmed"
++			}
++		}
++	}
++
++	final, err := readSearchPage(page, keyword, true)
+@@ -178,22 +160,9 @@
+-		return ""
+-	}
+-	return res.Value.Str()
+-}
+-
+-// waitFeedsChanged 等筛选后的数据到位。
+-//
+-// 点完筛选项之后不能立刻读结果：站点是先把 feeds 清空、再灌入新数据，
+-// 中间这段时间读到的要么是空，要么还是筛选前那一批。原先用
+-// MustWait(__INITIAL_STATE__ !== undefined) 等，而这个条件从首屏起就为真、
+-// 立即返回，等于没等——多个筛选项一起用时表现为只有一部分生效。
+-//
+-// 超时不报错：筛选已经点上了，宁可返回可能偏旧的数据，也不要整个搜索失败。
+-func waitFeedsChanged(page *rod.Page, before string, timeout time.Duration) {
+-	deadline := time.Now().Add(timeout)
+-	for time.Now().Before(deadline) {
+-		if now := readFeedIDs(page); now != "" && now != before {
+-			return
+-		}
+-		time.Sleep(300 * time.Millisecond)
+-	}
+-	logrus.Warnf("筛选后等待结果刷新超时（%s），返回的可能是筛选前的数据", timeout)
++		return nil, err
++	}
++	if final.IDs == nil {
++		return nil, fmt.Errorf("等待搜索数据就绪超时")
++	}
++	if s.FilterConfirmation == "confirmed" && !slices.Equal(confirmedIDs, final.IDs) {
++		s.FilterConfirmation = "unconfirmed"
++	}
++	return onlyNotes(final.Feeds), nil
+--- a/service.go
++++ b/service.go
+@@ -85,0 +86 @@
++	FilterConfirmation string `json:"filter_confirmation,omitempty"`
+@@ -406,0 +408 @@
++		FilterConfirmation: action.FilterConfirmation,

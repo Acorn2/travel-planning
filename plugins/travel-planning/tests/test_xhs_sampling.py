@@ -72,6 +72,60 @@ class XhsRouteSamplingTest(unittest.TestCase):
                     "xhs_search_records": contract.records(self.root),
                     "xhs_comment_reviews": comments.load_reviews(self.root, self.decisions)}}
 
+    def test_note_ids_ignore_empty_segments_and_preserve_order(self):
+        manifest = s.execution_log.read_json(self.root / "manifest.json")
+        manifest["xhs_comment_research_version"] = 3
+        s.execution_log.write_json(self.root / "manifest.json", manifest)
+        self.discover("成都")
+        first = self.note_id("成都", "play", 2)
+        second = self.note_id("成都", "eat", 3)
+        args = s.build_parser().parse_args([
+            "xhs-sample", "--workspace", str(self.root), "--batch-size", "2",
+            "--note-ids", f"{first}, , {second},",
+        ])
+        with patch.object(s, "xhs_detail", side_effect=lambda query: self.payload(query.note_id)) as detail, \
+             patch.object(s.time, "sleep"):
+            s.xhs_sample(args)
+        self.assertEqual([call.args[0].note_id for call in detail.call_args_list], [first, second])
+
+    def test_v3_skips_single_failure_and_stops_on_second_or_challenge(self):
+        manifest = s.execution_log.read_json(self.root / "manifest.json")
+        manifest.update(xhs_comment_research_version=3, xhs_sample_profile="standard")
+        s.execution_log.write_json(self.root / "manifest.json", manifest)
+        self.discover("成都")
+        args = s.build_parser().parse_args(["xhs-sample", "--workspace", str(self.root)])
+        for failures, count in [(["timeout", "invalid_response"], 2), (["verification_required"], 1),
+                                (["quota_exceeded"], 1), (["login_required"], 1), (["restriction_unknown"], 1),
+                                (["request_timeout"], 1), (["mcp_rate_limited"], 1), (["mcp_auth_failed"], 1)]:
+            with patch.object(s, "xhs_detail", side_effect=[s.AdapterError(kind, kind) for kind in failures]) as read:
+                report = s.xhs_sample(args)
+            self.assertEqual(report["failure_kind"], failures[-1])
+            self.assertEqual(read.call_count, count)
+            self.assertEqual(len(s.execution_log.read_json(self.root / "state/xhs-reviews.json")), 2)
+            self.assertEqual(report["sampled_total"], 0)
+
+    def test_ranked_discovery_metadata_and_board_diversity(self):
+        def save(board, rows):
+            contract.store_search(self.root, {"search_design": {"destination": "成都", "scope": "eat", "stage": "discovery"},
+                "query": {"keyword": "成都美食推荐", "filters": {"sort_by": board, "publish_time": "half_year"}},
+                "checked_at": "2026-10-26T10:00:00Z", "search_status": "success",
+                "candidate_note_ids": [r[0] for r in rows], "candidates": [
+                    {"note_id": n, "note_type": t, "author": a, "title": n, "interactions": {"collections": v},
+                     "userId": "private", "media": "https://example.invalid/image", "xsec_token": "private"}
+                    for n, t, a, v in rows]})
+        save("most_collected", [("a", "image", "甲", "1.2万"), ("b", "image", "甲", "356"),
+                                ("v", "video", "丁", "2万")])
+        save("latest", [("c", "image", "乙", "100+"), ("d", "image", "丙", "9")])
+        searches = contract.records(self.root)
+        self.assertNotIn("private", json.dumps(searches))
+        self.assertNotIn("example.invalid", json.dumps(searches))
+        self.assertEqual([contract.interaction_count(v) for v in ("1.2万", "356", "100+")], [12000, 356, 100])
+        def rank(sample):
+            ids = ["a", "b", "c", "d", "v"]
+            return contract.rank_candidates(searches, "成都", "eat", [i for i in ids if i not in sample], sample)
+        self.assertEqual(set(rank(set())[:2]), {"a", "c"})
+        self.assertEqual(rank({"a"})[-2:], ["b", "v"])
+
     def test_missing_city_is_blocked_even_without_any_search_for_it(self):
         self.finish_city("成都")
         issues = contract.audit_searches(self.data())[0]

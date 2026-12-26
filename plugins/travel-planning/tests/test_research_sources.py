@@ -19,6 +19,13 @@ SPEC.loader.exec_module(research_sources)
 
 
 class ResearchSourcesTest(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        account = patch.object(research_sources.xhs_client, "XHS_DATA_ROOT", Path(home.name))
+        account.start()
+        self.addCleanup(account.stop)
+
     def test_mcp_preflight_runs_handshake_and_read_only_smoke_query(self) -> None:
         with patch.object(
             research_sources,
@@ -247,16 +254,11 @@ class ResearchSourcesTest(unittest.TestCase):
 
     def test_xhs_health_probes_streamable_http_mcp(self) -> None:
         transport = {"status": "ready", "tools": ["check_login_status", "search_feeds", "get_feed_detail"]}
-        with patch.object(research_sources, "probe_mcp_http", return_value=transport) as probe:
+        with patch.object(research_sources, "probe_xhs", return_value=transport) as probe:
             result = research_sources.xhs_health(Namespace())
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["provider"], "xpzouying/xiaohongshu-mcp")
-        probe.assert_called_once_with(
-            "http://127.0.0.1:18061/mcp",
-            15,
-            {"check_login_status", "search_feeds", "get_feed_detail"},
-            None,
-        )
+        probe.assert_called_once_with(15)
 
     def test_xhs_login_status_uses_read_only_mcp_tool(self) -> None:
         with patch.object(research_sources, "xhs_mcp_call", return_value={"text": "✅ 已登录\n用户名: test"}) as call:
@@ -268,7 +270,7 @@ class ResearchSourcesTest(unittest.TestCase):
         args = Namespace(timeout=7, skip_upstream=False)
         transport = {"status": "ready", "tools": ["check_login_status", "search_feeds", "get_feed_detail"]}
         with (
-            patch.object(research_sources, "probe_mcp_http", return_value=transport) as probe,
+            patch.object(research_sources, "probe_xhs", return_value=transport) as probe,
             patch.object(
                 research_sources,
                 "xhs_login_status",
@@ -278,12 +280,7 @@ class ResearchSourcesTest(unittest.TestCase):
             result = research_sources._xiaohongshu_preflight(args, True)
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["kind"], "mcp_streamable_http")
-        probe.assert_called_once_with(
-            "http://127.0.0.1:18061/mcp",
-            7,
-            {"check_login_status", "search_feeds", "get_feed_detail"},
-            None,
-        )
+        probe.assert_called_once_with(7, online=True)
 
     def test_xhs_search_caches_token_but_never_outputs_it(self) -> None:
         response = {
@@ -376,20 +373,21 @@ class ResearchSourcesTest(unittest.TestCase):
                 json.dumps({"version": 1, "notes": {"note-1": {"xsec_token": "cached-token"}}}),
                 encoding="utf-8",
             )
+            cache.chmod(0o600)
             with patch.dict(os.environ, {"XHS_TOKEN_CACHE": str(cache)}, clear=False):
                 with patch.object(
                     research_sources,
                     "xhs_mcp_call",
                     side_effect=[{"text": "✅ 已登录\n用户名: test"}, response],
                 ) as call:
-                    result = research_sources.xhs_detail(Namespace(note_id="note-1", all_comments=False))
+                    result = research_sources.xhs_detail(Namespace(note_id="note-1", all_comments=True))
             self.assertEqual(call.call_args_list[0].args[0], "check_login_status")
             self.assertEqual(call.call_args_list[1].args[0], "get_feed_detail")
             self.assertEqual(call.call_args_list[1].args[1]["xsec_token"], "cached-token")
             self.assertNotIn("token", json.dumps(result, ensure_ascii=False).lower())
             self.assertEqual(result["note"]["title"], "路线实测")
             self.assertEqual(result["note"]["description_excerpt"], "从东门进入步行较少")
-            self.assertEqual(result["comment_collection"]["mode"], "sampled")
+            self.assertEqual(result["comment_collection"]["mode"], "expanded")
             self.assertEqual(result["comments"][0]["comment_id"], "comment-1")
             self.assertEqual(result["comments"][0]["author"], "实测游客")
             self.assertEqual(result["comments"][0]["content"], "早上去人少很多，建议从东门进。")
@@ -430,7 +428,7 @@ class ResearchSourcesTest(unittest.TestCase):
             comment_limit=30,
             include_replies=True,
             reply_limit=8,
-            scroll_speed="slow",
+            scroll_speed="fast",
         )
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "tokens.json"
@@ -438,6 +436,7 @@ class ResearchSourcesTest(unittest.TestCase):
                 json.dumps({"version": 1, "notes": {"note-1": {"xsec_token": "cached-token"}}}),
                 encoding="utf-8",
             )
+            cache.chmod(0o600)
             with patch.dict(os.environ, {"XHS_TOKEN_CACHE": str(cache)}, clear=False):
                 with patch.object(
                     research_sources,
@@ -455,7 +454,7 @@ class ResearchSourcesTest(unittest.TestCase):
                 "limit": 30,
                 "click_more_replies": True,
                 "reply_limit": 8,
-                "scroll_speed": "slow",
+                "scroll_speed": "fast",
             },
         )
         self.assertEqual(result["comment_collection"]["mode"], "expanded")
@@ -563,7 +562,7 @@ class ResearchSourcesTest(unittest.TestCase):
                 research_sources.xhs_search(args)
         self.assertEqual(error.exception.failure_kind, "login_required")
         self.assertIn("setup.py login", str(error.exception))
-        call.assert_called_once_with("check_login_status", {}, timeout=60)
+        call.assert_called_once_with("check_login_status", {}, timeout=110)
 
     def test_xhs_excerpt_is_bounded(self) -> None:
         excerpt = research_sources.xhs_excerpt("  " + "体验很好 " * 100, limit=32)

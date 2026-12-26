@@ -43,6 +43,14 @@ class AuditItineraryTest(unittest.TestCase):
         self.assertEqual(result["restaurant_audit"]["used_meal_slot_count"], 3)
         self.assertEqual(result["restaurant_audit"]["restaurant_count"], 5)
 
+    def test_source_url_and_event_references_are_blocking(self):
+        data = self.load_example()
+        data["sources"][0]["url"] = "http://example.org/source"
+        data["days"][0]["events"][0]["source_ids"] = ["unregistered"]
+        report = audit_itinerary.audit(data)
+        self.assertTrue(any("$.sources[0].url" in error for error in report["blocking"]))
+        self.assertTrue(any("$.days[0].events[0].source_ids[0]" in error for error in report["blocking"]))
+
     def test_invalid_event_prose_is_blocked_without_crashing(self) -> None:
         for field in ("details", "tips"):
             for value in ([{"plan": "原始对象"}], {"plan": "原始对象"}, 60, True, [""]):

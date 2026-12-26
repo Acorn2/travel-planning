@@ -6,21 +6,29 @@ agent actually browsed a page or whether a subjective recommendation is correct.
 from __future__ import annotations
 
 from datetime import date, datetime
-import importlib.util
 from pathlib import Path
 from math import isfinite
 from typing import Any
 from urllib.parse import urlparse
 
-SEARCH_SPEC = importlib.util.spec_from_file_location("xhs_search_contract", Path(__file__).with_name("xhs_search_contract.py"))
-assert SEARCH_SPEC and SEARCH_SPEC.loader
-xhs_search_contract = importlib.util.module_from_spec(SEARCH_SPEC)
-SEARCH_SPEC.loader.exec_module(xhs_search_contract)
+import sys
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import xhs_search_contract
 
 
 CHANNELS = {"web_search", "browser", "mcp", "api", "user"}
 SOURCE_KINDS = {"official", "government", "transport_official", "merchant", "editorial", "travel_guide", "community", "map", "restaurant_platform", "booking_platform", "weather_api"}
 EVIDENCE_STATUSES = {"verified", "platform_reported", "community_reported", "partial", "estimated", "to_recheck"}
+
+
+COMMUNITY_RECHECK_KEYWORDS = (
+    "开放", "施工", "营业", "价格", "预约", "购票", "交通", "停车", "安全",
+    "open", "construction", "hours", "price", "reservation", "ticket",
+    "transport", "parking", "safety",
+)
 
 
 def validate_event_prose(event: dict[str, Any]) -> None:

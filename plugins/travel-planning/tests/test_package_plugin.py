@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -15,6 +16,22 @@ if not MODULE_PATH.is_file():
 SPEC = importlib.util.spec_from_file_location("package_plugin", MODULE_PATH)
 package_plugin = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(package_plugin)
+
+
+class InstalledEntrypointsTest(unittest.TestCase):
+    def test_travel_commands_start_outside_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package_plugin.build_archive(package_plugin.DEFAULT_PLUGIN_DIR, root / "plugin.zip", "bundle")
+            with zipfile.ZipFile(root / "plugin.zip") as archive:
+                archive.extractall(root)
+            scripts = root / "bundle" / package_plugin.DEFAULT_PLUGIN_DIR / "skills/travel-planning/scripts"
+            for command in ("research_workspace", "research_sources", "assemble_itinerary",
+                            "audit_itinerary", "render_itinerary", "prepare_visuals"):
+                with self.subTest(command=command):
+                    result = subprocess.run([sys.executable, "-I", "-B", scripts / f"{command}.py", "--help"],
+                                            cwd=root, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class PackagePluginTest(unittest.TestCase):
@@ -38,7 +55,8 @@ class PackagePluginTest(unittest.TestCase):
 
     def test_tracked_private_files_are_excluded_even_without_ignore_rules(self) -> None:
         forbidden = [".env", ".env.production", "config/sources.local.env", "state/cookies.json",
-                     "config/private.key", "state/service.json", ".travel-research/trip/manifest.json", ".DS_Store", ".idea/workspace.xml"]
+                     "config/private.key", "state/service.json", "state/.xhs_tokens.json",
+                     "state/.xhs-images/id.json", "state/research-pause.json", "state/search-tokens.json", ".travel-research/trip/manifest.json", ".DS_Store", ".idea/workspace.xml"]
         paths = [self.write(str(self.plugin / name)) for name in forbidden]
         template = self.write(str(self.plugin / "config/sources.example.env"))
         candidates = [path.relative_to(self.root) for path in [*paths, template]]

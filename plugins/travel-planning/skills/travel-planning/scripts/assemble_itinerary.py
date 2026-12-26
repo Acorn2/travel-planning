@@ -5,27 +5,23 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
+import re
+import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 
-EVIDENCE_SPEC = importlib.util.spec_from_file_location("research_evidence", Path(__file__).with_name("research_evidence.py"))
-assert EVIDENCE_SPEC and EVIDENCE_SPEC.loader
-research_evidence = importlib.util.module_from_spec(EVIDENCE_SPEC)
-EVIDENCE_SPEC.loader.exec_module(research_evidence)
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-EXECUTION_SPEC = importlib.util.spec_from_file_location("execution_log", Path(__file__).with_name("execution_log.py"))
-assert EXECUTION_SPEC and EXECUTION_SPEC.loader
-execution_log = importlib.util.module_from_spec(EXECUTION_SPEC)
-EXECUTION_SPEC.loader.exec_module(execution_log)
+import research_evidence
 
-COMMENT_SPEC = importlib.util.spec_from_file_location("xhs_comment_contract", Path(__file__).with_name("xhs_comment_contract.py"))
-assert COMMENT_SPEC and COMMENT_SPEC.loader
-xhs_comment_contract = importlib.util.module_from_spec(COMMENT_SPEC)
-COMMENT_SPEC.loader.exec_module(xhs_comment_contract)
+import execution_log
+
+import xhs_comment_contract
+from lib.trip_execution import execution_review
 
 
 ALLOWED_ACTION_TYPES = {
@@ -104,7 +100,7 @@ def normalize_actions(
     result = []
     for item in items or []:
         if not isinstance(item, dict) or not str(item.get("url") or "").startswith("https://"):
-            continue
+            raise AssemblyError("action_links 中的操作链接必须提供 HTTPS 地址")
         action_type = ACTION_ALIASES.get(
             str(item.get("type") or default_type), str(item.get("type") or default_type)
         )
@@ -134,10 +130,12 @@ def normalize_cost(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "name": item.get("name") or ("成人基础门票" if item.get("kind") == "base_ticket" else "费用"),
         "kind": item.get("kind") or ("base_ticket" if role == "baseline" else "optional_experience"),
-        "unit_price": money(unit_price),
+        "unit_price": unit_price if item.get("unit") else money(unit_price),
+        **{k: item[k] for k in ("unit", "currency", "scope", "times", "nights", "rooms", "paid",
+                                "cost_id", "covered_by", "basis") if k in item},
         "quantity": item.get("quantity", 1),
         "subtotal": money(subtotal),
-        "pricing_role": "baseline" if role == "baseline" else ("alternative" if role == "alternative" else "optional"),
+        "pricing_role": role if role in ("baseline", "alternative", "unselected") else "optional",
         "required": role == "baseline",
         "status": item.get("status") or "to_recheck",
         "source_ids": item.get("source_ids") or [],
@@ -319,7 +317,7 @@ def build_attraction_event(
     exit_point = deep_merge(attraction.get("exit") or {}, config.get("exit") or {})
     action_url = official.get("booking_url") or wechat.get("guide_url") or official.get("homepage_url")
     result = {
-        "id": config["event_id"], "time": config["start"], "end_time": config["end"],
+        "id": config.get("event_id"), "time": config["start"], "end_time": config["end"],
         "type": "attraction", "attraction_id": attraction["id"], "title": config["title"],
         "subtitle": config.get("subtitle") or defaults["attraction_subtitle"],
         "duration": f"约{end - start}分钟", "area": attraction.get("area"),
@@ -428,8 +426,10 @@ def load_collections(
             payload = task_results.setdefault(task_id, read_json(workspace / "results" / f"{task_id}.json"))
         elif binding.get("file"):
             payload = read_json(workspace / str(binding["file"]))
+        elif "items" in binding:
+            payload = binding["items"]
         else:
-            raise AssemblyError(f"collections.{name} 必须声明 task 或 file")
+            raise AssemblyError(f"collections.{name} 必须声明 task、file 或 items")
         raw = get_path(payload, str(binding.get("path") or ""))
         if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
             raise AssemblyError(f"collections.{name} 指向的值必须是对象数组")
@@ -662,11 +662,71 @@ def validate_plan(workspace: Path, plan: dict[str, Any]) -> None:
         )
 
 
-def assemble(workspace: Path, plan_path: Path) -> dict[str, Any]:
+def set_normalized(item, key, value, path, changes):
+    if item.get(key) != value:
+        changes.append({"json_path": f"{path}.{key}", "before": item.get(key), "after": value})
+        item[key] = value
+
+
+def normalize_event(event, day, seq, changes):
+    path = f"$.days[{day - 1}].events[{seq - 1}]"
+    if not event.get("id") and event.get("type"):
+        set_normalized(event, "id", f"d{day}-{event['type']}-{seq}", path, changes)
+    points = (event.get("execution") or {}).get("checkpoints") or []
+    point_paths = [(point, f"{path}.execution.checkpoints[{i}]") for i, point in enumerate(points)]
+    for item, item_path in [(event, path), *point_paths]:
+        for key in ("time", "end_time"):
+            text = item.get(key)
+            if isinstance(text, str) and re.fullmatch(r"[0-9]:[0-5][0-9]", text):
+                set_normalized(item, key, "0" + text, item_path, changes)
+    previous = -1
+    for point in points:
+        try:
+            start, end = hm(str(point.get("time"))), hm(str(point.get("end_time")))
+        except AssemblyError:
+            return
+        if previous > start or start > end:
+            return
+        previous = end
+    for i, (point, point_path) in enumerate(point_paths, 1):
+        set_normalized(point, "order", i, point_path, changes)
+
+
+def normalize_community(planning, changes):
+    conflicts = {(c.get("target_entity_id"), c.get("topic")) for c in planning.get("community_evidence_conflicts", [])}
+    for i, item in enumerate(planning.get("community_evidence", [])):
+        path = f"$.planning.community_evidence[{i}]"
+        support, disputes = item.get("support_count"), item.get("contradiction_count")
+        if (type(support) is int and support <= 1 or type(disputes) is int and disputes > 0
+                or (item.get("target_entity_id"), item.get("topic")) in conflicts):
+            set_normalized(item, "community_confidence", "low", path, changes)
+        text = f"{item.get('topic', '')} {item.get('insight', '')}".casefold()
+        if any(keyword in text for keyword in research_evidence.COMMUNITY_RECHECK_KEYWORDS):
+            set_normalized(item, "needs_official_recheck", True, path, changes)
+
+
+def sync_research_sha(workspace, plan):
+    raw = (workspace / "state/research.json").read_bytes()
+    state = json.loads(raw)
+    for section in (state, state.get("global_state") or {}):
+        for key in ("conflicts", "community_evidence_conflicts"):
+            for conflict in section.get(key, []):
+                if (not isinstance(conflict, dict) or "selected_value" not in conflict
+                        or conflict.get("status") in {"pending", "unresolved"}
+                        or conflict.get("resolution") in {"pending", "unresolved"} or not (
+                        conflict.get("resolution") or conflict.get("selection_reason"))):
+                    raise AssemblyError(f"state/research.json.{key} 有未裁决冲突，须先解决再同步摘要")
+    plan["research_state_sha256"] = hashlib.sha256(raw).hexdigest()
+
+
+def assemble(workspace: Path, plan_path: Path, *, sync_sha: bool = False) -> dict[str, Any]:
     workspace = workspace.resolve()
     manifest_path = workspace / "manifest.json"
     plan = read_json(plan_path)
+    if sync_sha:
+        sync_research_sha(workspace, plan)
     validate_plan(workspace, plan)
+    changes = []
     defaults = default_settings(plan)
     collections, task_results = load_collections(workspace, plan)
     normalized, attraction_events = normalize_collections(collections, defaults, plan)
@@ -674,10 +734,11 @@ def assemble(workspace: Path, plan_path: Path) -> dict[str, Any]:
 
     days = []
     seen_event_ids: set[str] = set()
-    for source_day in plan["days"]:
+    scheduled_attractions = {}
+    for day_number, source_day in enumerate(plan["days"], 1):
         day = deepcopy(source_day)
         events = []
-        for spec in day.get("events") or []:
+        for seq, spec in enumerate(day.get("events") or [], 1):
             if spec.get("type") == "attraction":
                 attraction_id = str(spec.get("attraction_id") or "")
                 if attraction_id not in attraction_events:
@@ -689,6 +750,9 @@ def assemble(workspace: Path, plan_path: Path) -> dict[str, Any]:
                 research_evidence.validate_event_prose(event)
             except ValueError as error:
                 raise AssemblyError(str(error)) from error
+            normalize_event(event, day_number, seq, changes)
+            if spec.get("type") == "attraction":
+                scheduled_attractions.setdefault(attraction_id, event)
             event_id = str(event.get("id") or "")
             if not event_id:
                 raise AssemblyError("日程事件缺少 id")
@@ -703,8 +767,8 @@ def assemble(workspace: Path, plan_path: Path) -> dict[str, Any]:
     if plan.get("generate_attraction_booking_tasks", True):
         attraction_map = indexed(normalized.get("attractions", []))
         for attraction_id, attraction in attraction_map.items():
-            if attraction_id in attraction_events:
-                booking_tasks.append(build_booking_task(attraction, attraction_events[attraction_id], defaults))
+            if attraction_id in scheduled_attractions:
+                booking_tasks.append(build_booking_task(attraction, scheduled_attractions[attraction_id], defaults))
     booking_tasks.extend(deepcopy(plan.get("booking_tasks") or []))
 
     planning = {
@@ -738,16 +802,22 @@ def assemble(workspace: Path, plan_path: Path) -> dict[str, Any]:
     except ValueError as error:
         raise AssemblyError(str(error)) from error
     comment_version = read_json(manifest_path).get("xhs_comment_research_version", 0) if manifest_path.exists() else 0
-    if comment_version in {1, 2} or planning["xhs_comment_reviews"]:
+    if comment_version in {1, 2, 3} or planning["xhs_comment_reviews"]:
         planning["xhs_comment_research_version"] = max(comment_version, 2 if any(
             r.get("capture_id") for r in planning["xhs_comment_reviews"]) else 1)
     try:
-        planning["xhs_search_records"] = research_evidence.xhs_search_contract.records(workspace)
+        contract = research_evidence.xhs_search_contract
+        planning["xhs_search_records"] = contract.active_searches(workspace, contract.records(workspace))
     except ValueError as error:
         raise AssemblyError(str(error)) from error
     if (manifest_path.exists() and read_json(manifest_path).get("xhs_search_design_version") == 1) or planning["xhs_search_records"]:
         planning["xhs_search_design_version"] = 1
     if manifest_path.exists() and read_json(manifest_path).get("xhs_detail_sampling_version") == 1:
+        manifest = read_json(manifest_path)
+        if "planning_profile" in manifest:
+            planning["planning_profile"] = manifest["planning_profile"]
+        if "xhs_sample_profile" in manifest:
+            planning["xhs_sample_profile"] = manifest["xhs_sample_profile"]
         planning["xhs_detail_sampling_version"] = 1
         planning["xhs_research_mode"] = research_evidence.xhs_search_contract.research_mode(workspace=workspace)
     route_proposals = deepcopy(plan.get("route_proposals") or [])
@@ -772,17 +842,29 @@ def assemble(workspace: Path, plan_path: Path) -> dict[str, Any]:
                 research_evidence.validate_area_meal(meal)
             except ValueError as error:
                 raise AssemblyError(f"区域餐窗 {meal.get('id') or '未注明'}：{error}") from error
-    return {
+    normalize_community(planning, changes)
+    sources = collect_sources(workspace, plan.get("source_ids"))
+    if sync_sha:
+        execution_log.write_json(plan_path, plan)
+    payload = {
+        "assembly_normalizations": changes,
         "trip": deepcopy(plan["trip"]), "workflow": deepcopy(plan["workflow"]),
         "route_proposals": route_proposals,
         "planning": planning, "days": days,
-        "sources": collect_sources(workspace, plan.get("source_ids")),
+        "sources": sources,
         **({"claims": deepcopy(plan["claims"])} if "claims" in plan else {}),
     }
+    try:
+        execution_review(payload)
+    except ValueError as error:
+        raise AssemblyError(str(error)) from error
+    return payload
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audit", action="store_true")
+    parser.add_argument("--sync-research-sha", action="store_true")
     parser.add_argument("--workspace", required=True, type=Path)
     parser.add_argument("--plan", type=Path, help="默认使用 <workspace>/state/itinerary-plan.json")
     parser.add_argument("--output", type=Path, help="默认写入 <workspace>/artifacts/itinerary.json")
@@ -802,10 +884,17 @@ def main() -> int:
     plan_path = args.plan.resolve() if args.plan else workspace / "state" / "itinerary-plan.json"
     output = args.output.resolve() if args.output else workspace / "artifacts" / "itinerary.json"
     with execution_log.measured(workspace, "assembly", "assemble"):
-        payload = assemble(workspace, plan_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        xhs_comment_contract.record_plan_input(workspace, plan_path, payload, output)
+        with execution_log.query_lock(plan_path.with_suffix(".lock")):
+            payload = assemble(workspace, plan_path, sync_sha=args.sync_research_sha)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            execution_log.write_json(output, payload)
+            xhs_comment_contract.record_plan_input(workspace, plan_path, payload, output)
+    if args.audit:
+        from audit_itinerary import audit
+        report = audit(payload, workspace)
+        print(json.dumps({"output": str(output), "normalizations": payload["assembly_normalizations"],
+                          **report}, ensure_ascii=False, indent=2))
+        return 2 if report["blocking"] else 0
     print(output)
     return 0
 
