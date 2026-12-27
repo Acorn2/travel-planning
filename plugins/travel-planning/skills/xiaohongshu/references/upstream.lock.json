@@ -4,7 +4,7 @@
   "version": "v2.5.0",
   "commit": "6583124dfda92312b6bc19a042a6acfae63fe498",
   "license": "Apache-2.0",
-  "integration": "local Streamable HTTP MCP; pinned source plus reproducible local search-wait repair",
+  "integration": "local authenticated read-only Streamable HTTP MCP; pinned source plus reproducible local search-wait and readonly-routes repairs",
   "endpoint": "http://127.0.0.1:18061/mcp",
   "assets": {
     "xiaohongshu-mcp-darwin-arm64": "sha256:3e32e08c3403d22a5efef2f06aa52630b458819fc54474cba23e896c7092c38e",
@@ -14,10 +14,12 @@
   },
   "installer": "skills/xiaohongshu/scripts/setup.py",
   "local_repair": {
-    "version": "search-ready-v4",
+    "version": "search-ready-v5",
     "source_sha256": "881350807ed7cc07c47820a5d554c7092593b2a040302cec67e27c6e63d0f7c3",
     "patch": "references/search-wait.patch",
     "source_overlay": "scripts/search_ready.go",
+    "readonly_patch": "references/readonly.patch",
+    "readonly_overlay": "scripts/readonly_routes.go",
     "go_version": "go1.25.5",
     "toolchains": {
       "darwin-arm64": {

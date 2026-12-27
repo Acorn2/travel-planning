@@ -1,0 +1,15 @@
+--- a/mcp_server.go
++++ b/mcp_server.go
+@@ -138,2 +138,2 @@
+-	// 注册所有工具
+-	registerTools(server, appServer)
++	// Modified by Travel Planning: register only the three read-only research tools.
++	registerTravelTools(server, appServer)
+--- a/main.go
++++ b/main.go
+@@ -28,0 +29,5 @@
++	os.Unsetenv("AUTH_TOKEN")
++	// Modified by Travel Planning: require loopback binding and local authentication before browser setup.
++	if !travelLocalConfig(port, token) {
++		logrus.Fatal("Travel Planning requires loopback address and local authentication token")
++	}

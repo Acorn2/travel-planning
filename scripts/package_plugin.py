@@ -17,7 +17,7 @@ DEFAULT_MARKETPLACE_FILE = Path(".agents/plugins/marketplace.json")
 DEFAULT_OUTPUT = Path("output/travel-planning-marketplace.zip")
 DEFAULT_BUNDLE_NAME = "travel-planning-marketplace"
 PRIVATE_DIRECTORIES = {".xhs-images", ".git", ".idea", ".tmp", ".travel-research", ".travel-tools", "travel-plans", "node_modules", "__pycache__"}
-PRIVATE_FILENAMES = {".xhs_tokens.json", ".DS_Store", "cookies.json", "credentials.json", "service.pid", "service.json", "service.log", "lifecycle.log", "research-pause.json", "search-tokens.json", "id_rsa", "id_ed25519"}
+PRIVATE_FILENAMES = {".xhs_tokens.json", ".DS_Store", "cookies.json", "credentials.json", "service.pid", "service.json", "service-auth.json", "service.log", "lifecycle.log", "research-pause.json", "search-tokens.json", "login-verified.json", "last-search.json", "last-detail.json", "id_rsa", "id_ed25519"}
 
 
 def distributable_path(path: Path) -> bool:

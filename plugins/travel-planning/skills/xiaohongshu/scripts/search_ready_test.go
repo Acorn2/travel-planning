@@ -45,8 +45,11 @@ func TestSearchReadiness(t *testing.T) {
 		{"wrong_keyword", `window.__INITIAL_STATE__={search:{feeds:{value:[{id:'fixture-note',modelType:"note",noteCard:{}}]}}};`, `<section class="note-item"><a href="/explore/fixture-note">note</a></section>`, "other", "超时"},
 		{"stale_state_without_matching_card", `window.__INITIAL_STATE__={search:{feeds:{value:[{id:'old',modelType:"note",noteCard:{}}]}}};`, `<section class="note-item"><a href="/explore/new">note</a></section>`, "test", "超时"},
 		{"confirmed_empty", `window.__INITIAL_STATE__={search:{feeds:{value:[]}}};`, `<div class="search-empty">暂无搜索结果</div>`, "test", ""},
-		{"captcha", "", `<div class="captcha-modal">验证</div>`, "test", "verification_required"},
-		{"rate_limit", "", `<div role="alert">请求频繁</div>`, "test", "verification_required"},
+		{"captcha", "", `<div class="captcha-modal">验证</div>`, "test", "captcha_visible"},
+		{"rate_limit", "", `<div role="alert">请求频繁</div>`, "test", "access_frequency"},
+		{"restricted", "", `<div class="error-page">访问受限</div>`, "test", "access_restricted"},
+		{"device_verify", "", `<div class="security-page">请完成设备验证</div>`, "test", "device_verification"},
+		{"security_verify", "", `<div class="verify-modal">安全验证</div>`, "test", "security_verification"},
 		{"login", "", `<div class="login-container">登录</div>`, "test", "login_required"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -65,9 +65,12 @@ class XhsRuntimeBuildTest(unittest.TestCase):
     def test_runtime_endpoints_and_source_lock_agree(self):
         lock = json.loads(build.LOCK.read_text())
         mcp = json.loads((ROOT / ".mcp.json").read_text())
-        self.assertEqual(mcp["mcpServers"]["xiaohongshu-mcp"]["url"], lock["endpoint"])
-        self.assertEqual(lock["local_repair"]["version"], "search-ready-v4")
+        self.assertEqual(lock["endpoint"], "http://127.0.0.1:18061/mcp")
+        self.assertEqual(mcp["mcpServers"]["xiaohongshu-mcp"]["args"], ["./scripts/providers/xiaohongshu_mcp.py"])
+        self.assertEqual(lock["local_repair"]["version"], "search-ready-v5")
         self.assertIn("waitSearchReady", (build.SKILL_ROOT / lock["local_repair"]["patch"]).read_text())
+        self.assertIn("registerTravelTools", (build.SKILL_ROOT / lock["local_repair"]["readonly_patch"]).read_text())
+        self.assertTrue((build.SKILL_ROOT / lock["local_repair"]["readonly_overlay"]).is_file())
 
 
 if __name__ == "__main__":

@@ -18,5 +18,6 @@ docs/
 *.env
 !.env.example
 !*.example.env
+service-auth.json
 # Local itinerary design prototypes and screenshots; reusable UI lives in web/src/.
 /designs/

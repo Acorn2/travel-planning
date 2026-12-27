@@ -12,7 +12,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from .contract import InputError
 from .execution import time_limit
-from .storage import SECRET_PARAMETER
+from .storage import SECRET_PARAMETER, read_private_json
 
 DEFAULT_PORT = 18062
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -50,9 +50,15 @@ MESSAGES = {
 
 
 class XhsError(RuntimeError):
-    def __init__(self, status):
+    def __init__(self, status, signal=None):
         super().__init__(MESSAGES.get(status, MESSAGES["provider_error"]))
         self.status = status
+        self.signal = signal or status
+        self.operation = "account"
+        self.at = None
+        self.paused = False
+        self.external = False
+        self.mirrored = False
         self.attempts = []
 
 
@@ -111,6 +117,34 @@ def failure_kind(message, default="provider_error"):
     return default
 
 
+SIGNALS = {
+    "access_frequency": ("access_frequency", "操作频繁", "请求频繁", "访问频繁", "请求过于频繁", "访问过于频繁", "操作过于频繁"),
+    "access_restricted": ("access_restricted", "限制访问", "访问受限", "异常访问"),
+    "device_verification": ("device_verification", "设备验证"),
+    "security_verification": ("security_verification", "安全验证", "security verification"),
+    "captcha_visible": ("captcha_visible", "captcha", "验证码", "滑块"),
+}
+
+
+def failure(message, default="provider_error", *, operation="account"):
+    text = str(message).lower()
+    if text.strip() == "429":
+        error = XhsError("mcp_rate_limited", "http_429")
+        error.operation = operation
+        return error
+    # Legacy servers collapsed multiple challenges into a single generic phrase.
+    if "需要验证码或设备验证" not in text:
+        for signal, terms in SIGNALS.items():
+            if any(term in text for term in terms):
+                error = XhsError("risk_control", signal)
+                error.operation = operation
+                return error
+    kind = failure_kind(message, default)
+    error = XhsError(kind, "http_429" if kind == "mcp_rate_limited" and "429" in text else None)
+    error.operation = operation
+    return error
+
+
 def parse_response(response, request_id):
     if response.headers.get("Content-Type", "").split(";", 1)[0].strip() != "text/event-stream":
         body = response.read(MAX_RESPONSE_BYTES + 1)
@@ -139,8 +173,9 @@ def parse_response(response, request_id):
 
 
 class MCPClient:
-    def __init__(self, endpoint=None, timeout=110):
+    def __init__(self, endpoint=None, timeout=110, *, auth_file=None):
         self.endpoint = endpoint or mcp_endpoint()
+        self.auth_file = auth_file
         self.timeout = timeout
         self.session = None
         self.protocol = None
@@ -156,6 +191,15 @@ class MCPClient:
             message["id"] = self.counter
         headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
                    "User-Agent": "xiaohongshu-search/1.0"}
+        if self.auth_file is not None:
+            try:
+                auth = read_private_json(self.auth_file)
+            except (InputError, ValueError, OSError):
+                raise XhsError("mcp_auth_failed") from None
+            if (not isinstance(auth, dict) or auth.get("endpoint") != self.endpoint
+                    or not isinstance(auth.get("key"), str) or not re.fullmatch(r"[a-f0-9]{64}", auth["key"])):
+                raise XhsError("mcp_auth_failed")
+            headers["Authorization"] = "Bearer " + auth["key"]
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         if self.protocol:
@@ -171,7 +215,7 @@ class MCPClient:
             with error:
                 kind = {401: "mcp_auth_failed", 403: "mcp_access_denied", 429: "mcp_rate_limited"}.get(
                     error.code, "runtime_unavailable" if error.code >= 500 else "provider_error")
-            raise XhsError(kind) from None
+            raise XhsError(kind, "http_429" if error.code == 429 else None) from None
         except (URLError, OSError, HTTPException) as error:
             if isinstance(getattr(error, "reason", error), TimeoutError):
                 raise XhsError("request_timeout") from None
@@ -218,7 +262,7 @@ class MCPClient:
                  and block.get("type") == "text" and isinstance(block.get("text"), str)] if isinstance(content, list) else []
         text = "\n".join(texts).strip()
         if result.get("isError"):
-            raise XhsError(failure_kind(text or result.get("structuredContent")))
+            raise failure(text or result.get("structuredContent"), operation=tool)
         value = result.get("structuredContent")
         if value is None:
             try:
@@ -228,11 +272,11 @@ class MCPClient:
         if not isinstance(value, dict):
             raise XhsError("invalid_response")
         if value.get("success") is False or value.get("error"):
-            raise XhsError(failure_kind(value))
+            raise failure(value, operation=tool)
         if tool != "check_login_status" and isinstance(value.get("text"), str) and not ({"data", "feeds", "note"} & value.keys()):
-            kind = failure_kind(value["text"], "invalid_response")
-            if kind != "invalid_response":
-                raise XhsError(kind)
+            err = failure(value["text"], "invalid_response", operation=tool)
+            if err.status != "invalid_response":
+                raise err
         return value
 
     def require_login(self):
@@ -243,11 +287,13 @@ class MCPClient:
             message = session.get("text")
             # The pinned server prints the account name on the second line.
             line = message.strip().splitlines()[0] if isinstance(message, str) and message.strip() else ""
-            kind = failure_kind(line, "invalid_response")
-            if kind in STOP_STATES or kind in MCP_STOP_STATES:
-                raise XhsError(kind)
+            err = failure(line, "invalid_response", operation="check_login_status")
+            if err.status in STOP_STATES or err.status in MCP_STOP_STATES:
+                raise err
             if logged_in is False:
-                raise XhsError("auth_required")
+                err = XhsError("auth_required")
+                err.operation = "check_login_status"
+                raise err
             if logged_in is True or "已登录" in line or "logged in" in line.lower():
                 return
         raise XhsError("invalid_response")

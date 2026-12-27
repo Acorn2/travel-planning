@@ -40,7 +40,7 @@ class BatchTest(unittest.TestCase):
 
     def cli(self, command, *flags, code=0):
         args = ["research_sources.py", command, "--workspace", str(self.root), *flags]
-        if command not in {"xhs-login-status", "xhs-detail", "xhs-review", "xhs-save-review"}:
+        if command not in {"xhs-login-status", "xhs-detail", "xhs-review", "xhs-save-review", "xhs-state"}:
             args.extend(["--destination", "宜昌"])
         with patch.object(sys, "argv", args), patch.object(s, "output") as out:
             actual = s.main()
@@ -233,10 +233,12 @@ class BatchTest(unittest.TestCase):
 
     def test_account_pause_survives_commands_until_explicit_success(self):
         with patch.object(s.xhs_client.MCPClient, "probe"), patch.object(s.xhs_client.MCPClient, "call", side_effect=[
-            {"text": "已登录"}, s.xhs_client.XhsError("risk_control"),
-            {"text": "未知"}, {"text": "已登录"}, {"text": "已登录"}, response(("one", 1))]) as call:
+            {"text": "已登录"}, s.xhs_client.XhsError("risk_control", "captcha_visible"),
+            {"text": "未知"}, {"text": "已登录"}, response(("one", 1))]) as call:
             data = self.cli("xhs-batch", code=2)
             self.assertEqual(data["next_action"], "inspect_restriction")
+            self.assertEqual(data["recovery"]["signal"], "captcha_visible")
+            self.assertEqual(self.cli("xhs-state")["local_pause"]["signal"], "captcha_visible")
             self.cli("xhs-batch", "--resume", code=2)
             self.assertEqual(call.call_count, 2)
             self.cli("xhs-login-status", "--refresh", code=2)
@@ -246,8 +248,9 @@ class BatchTest(unittest.TestCase):
             resumed = self.cli("xhs-login-status", "--resume-account")
             self.assertEqual(resumed["search_availability"], "unconfirmed")
             self.assertFalse((self.home / "state/research-pause.json").exists())
+            # Recent successful resume reuses the 5-minute login TTL instead of re-checking login immediately.
             self.cli("xhs-discover", "--topic", "play")
-            self.assertEqual(call.call_count, 6)
+            self.assertEqual(call.call_count, 5)
 
     def test_scene_sampling_retains_latest_order_and_all_comments(self):
         with patch.object(s, "require_xhs_login"), patch.object(s, "xhs_mcp_call", side_effect=[
@@ -341,3 +344,65 @@ class BatchTest(unittest.TestCase):
                     self.cli("xhs-detail", "--note-id", "note1", code=2)
             cache.assert_not_called()
         self.assertEqual(s.xhs_comment_contract.latest_captures(self.root), {})
+
+    def test_search_and_detail_pacing_applies_to_live_calls_only(self):
+        detail_reply = {"note": {"noteId": "n1", "desc": "正文", "interactInfo": {"commentCount": 0}},
+                        "comments": {"list": [], "hasMore": False}}
+        detail_reply_2 = {"note": {"noteId": "n2", "desc": "正文2", "interactInfo": {"commentCount": 0}},
+                          "comments": {"list": [], "hasMore": False}}
+        with patch.object(s.xhs_client.MCPClient, "call", side_effect=[
+                {"text": "已登录"}, response(("n1", 5)), response(("n2", 5)), detail_reply, detail_reply_2]), \
+             patch("time.monotonic", return_value=100.0), patch("time.sleep") as sleep:
+            self.cli("xhs-discover", "--topic", "eat")
+            self.cli("xhs-discover", "--topic", "play")
+            # Reusing cached search must not sleep.
+            self.cli("xhs-discover", "--topic", "play")
+            self.cli("xhs-detail", "--note-id", "n1")
+            self.cli("xhs-detail", "--note-id", "n2")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [4.0, 3.0])
+        self.assertEqual((self.home / "state/last-search.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.home / "state/last-detail.json").stat().st_mode & 0o777, 0o600)
+
+    def test_optional_shared_account_home_honors_external_pause_without_clearing_it(self):
+        shared = self.root / "shared-account"
+        peer_pause = shared / "state/research-pause.json"
+        peer_pause.parent.mkdir(mode=0o700, parents=True)
+        s.xhs_client.write_json(peer_pause, {"status": "risk_control", "signal": "access_frequency",
+                                             "operation": "search_feeds", "owner": "gift-compass"})
+        with patch.dict(s.os.environ, {"TRAVEL_XHS_ACCOUNT_HOME": str(shared)}), \
+             patch.object(s.xhs_client.MCPClient, "probe"), patch.object(s.xhs_client.MCPClient, "call") as call:
+            state = self.cli("xhs-state")
+            self.assertTrue(state["local_pause"]["shared_pause"])
+            self.assertEqual(state["local_pause"]["signal"], "access_frequency")
+            blocked = self.cli("xhs-batch", code=2)
+            self.assertTrue(blocked["recovery"]["shared_pause"])
+            resumed = self.cli("xhs-login-status", "--resume-account", code=2)
+            self.assertTrue(resumed["recovery"]["shared_pause"])
+            call.assert_not_called()
+            self.assertTrue(peer_pause.exists())
+
+    def test_managed_service_auth_is_private_endpoint_bound_and_not_forwarded(self):
+        auth = self.home / "state/service-auth.json"
+        auth.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = "a" * 64
+        with patch.object(s.xhs_availability, "XHS_DATA_ROOT", self.home):
+            with s.xhs_availability.session() as active:
+                active.home = self.home
+                s.xhs_client.write_json(auth, {"endpoint": s.XHS_DEFAULT_URL, "key": key})
+                client = active.transport(15)
+                with patch.object(client.opener, "open") as send:
+                    auth.chmod(0o644)
+                    with self.assertRaises(s.xhs_client.XhsError) as err:
+                        client._exchange("notifications/initialized", notification=True)
+                    self.assertEqual(err.exception.status, "mcp_auth_failed")
+                    send.assert_not_called()
+                    auth.chmod(0o600)
+                    client._exchange("notifications/initialized", notification=True)
+                    self.assertEqual(send.call_args.args[0].get_header("Authorization"), "Bearer " + key)
+            with patch.dict(s.os.environ, {"XHS_MCP_URL": "http://127.0.0.1:19999/mcp"}), s.xhs_availability.session() as ext:
+                ext.home = self.home
+                ext_client = ext.transport(15)
+                self.assertIsNone(ext_client.auth_file)
+                with patch.object(ext_client.opener, "open") as send:
+                    ext_client._exchange("notifications/initialized", notification=True)
+                    self.assertIsNone(send.call_args.args[0].get_header("Authorization"))

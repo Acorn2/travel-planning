@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 检查登录 | `check_login_status` | 无 |
 | 搜索笔记 | `search_feeds` | `keyword`；可选 `filters.sort_by/note_type/publish_time` |
-| 笔记详情与评论 | `get_feed_detail` | `feed_id`、`xsec_token`；MCP 原生默认前10条，旅行包装命令默认 `load_all_comments=true, limit=25, click_more_replies=true, reply_limit=30, scroll_speed=fast`；参数是加载目标，不保证覆盖全部讨论 |
+| 笔记详情与评论 | `get_feed_detail` | `feed_id`、`xsec_token`；MCP 原生默认前10条，旅行包装命令默认 `load_all_comments=true, limit=25, click_more_replies=true, reply_limit=30, scroll_speed=normal`（可选 `fast`）；参数是加载目标，不保证覆盖全部讨论 |
 
 包装命令 `xhs-detail` 返回完整取得的 note.description、comments、review_threads、thread_manifest 与 comment_analysis，description_excerpt 仅为预览。v2 的 comment_insights/needs_recheck 为空，规则只提示阅读顺序，不自动生成共识或有价值数量；v2 逐篇提供 review_packet，v3 使用 xhs-review --all-pending 获取批量待审包，Agent 通过 xhs-review 的 --body-offset/--body-limit 和 --offset/--limit 分别读完本地正文与讨论串，按需实际查看图片，再提交语义洞察。
 
@@ -20,4 +20,4 @@
 
 服务返回页面等待超时或宽松模式筛选控件失败时，包装器实时复查登录，等待 2 秒后仅重试一次。超时保留原参数，控件失败则省略筛选并记录警告。严格模式不降级。网络请求超时、MCP 限流或拒绝访问均立即停止。平台验证、访问限制或登录失效会暂停账号，本人确认已处理后再用 `xhs-login-status --resume-account` 显式复查登录。禁止用普通刷新或直连查询代替。连接失败、格式异常与真实空结果不自动重试。
 
-以下均是写操作，只有用户明确要求相应动作时才能调用：`publish_content`、`publish_with_video`、`post_comment_to_feed`、`reply_comment_in_feed`、`like_feed`、`favorite_feed`。`delete_cookies` 会清除本地登录态，也需要用户明确要求。
+受管服务已通过本地补丁收敛为只读模式：移除通配 CORS 与全部 `/api/v1/*` REST 路由，仅保留 `/health` 与需要每次启动自动生成本地 Bearer Token 鉴权的 `/mcp` 端点，且仅注册上述 3 个只读工具，不暴露发布、评论、点赞、收藏或删 Cookie 等写操作。`.mcp.json` 通过 `./scripts/providers/xiaohongshu_mcp.py` 本地 stdio 桥接转发这 3 个只读工具，不向宿主暴露本地鉴权密钥。

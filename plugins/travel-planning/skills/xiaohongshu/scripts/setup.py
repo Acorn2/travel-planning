@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import platform
+import secrets
 import signal
 import socket
 import subprocess
@@ -61,6 +62,7 @@ class Runtime:
         self.state = self.root / "state"
         self.cookie = self.state / "cookies.json"
         self.record = self.state / "service.json"
+        self.auth = self.state / "service-auth.json"
         self.log = self.state / "lifecycle.log"
         self.port = 18061
         self.origin = f"http://127.0.0.1:{self.port}"
@@ -117,7 +119,7 @@ class Runtime:
         command = self.command(port)
         commands = {" ".join(command)}
         if allow_previous:
-            for repair in ("search-ready-v1", "search-ready-v2", "search-ready-v3"):
+            for repair in ("search-ready-v1", "search-ready-v2", "search-ready-v3", "search-ready-v4"):
                 previous = self.root / "releases" / f"{self.version}-{repair}" / self.binary("mcp").name
                 commands.add(" ".join([str(previous), *command[1:]]))
         if identity and identity["command"] in commands and {**identity, "port": port} == record:
@@ -194,9 +196,12 @@ class Runtime:
             except OSError:
                 raise RuntimeError("受管端口已被占用，请检查旅行插件的 18061 端口") from None
         command = self.command(self.port)
-        process = subprocess.Popen(command, cwd=self.state, env=self.environment(), stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                                   umask=0o077)
+        token = secrets.token_hex(32)
+        write_json(self.auth, {"endpoint": self.origin + "/mcp", "key": token})
+        self.auth.chmod(0o600)
+        process = subprocess.Popen(command, cwd=self.state, env={**self.environment(), "AUTH_TOKEN": token},
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True, umask=0o077)
         ready = False
         try:
             identity = process_identity(process.pid)
@@ -221,6 +226,7 @@ class Runtime:
                     process.terminate()
                     process.wait(timeout=10)
                 self.record.unlink(missing_ok=True)
+                self.auth.unlink(missing_ok=True)
                 self.event("start_failed")
 
     def stop(self):
@@ -243,6 +249,7 @@ class Runtime:
                     raise RuntimeError("无法在 10 秒内确认受管进程停止")
                 time.sleep(0.2)
         self.record.unlink(missing_ok=True)
+        self.auth.unlink(missing_ok=True)
         self.event("stopped")
         return {"status": "stopped"}
 
@@ -260,19 +267,27 @@ class Runtime:
         self.event("login_tool_completed")
         return {"status": "login_tool_completed", "cookie_file_present": True}
 
+    def diagnostics(self):
+        from lib import xhs_availability as availability
+        try:
+            pause = availability.pause_state(self.root)
+        except (OSError, ValueError):
+            return {"status": "error", "message": "本地小红书账号暂停记录无法读取，请检查权限与内容"}
+        return {"status": "paused", **pause} if pause else {"status": "no_pause", "data_root": str(self.root)}
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("install", "status", "stop", "login"):
+    for command in ("install", "status", "stop", "login", "diagnostics"):
         commands.add_parser(command)
     start = commands.add_parser("start")
     start.add_argument("--timeout", type=int, choices=range(5, 601), metavar="5-600", default=300)
     args = parser.parse_args(argv)
     try:
         runtime = Runtime()
-        if args.command == "status":
-            result = runtime.status()
+        if args.command in {"status", "diagnostics"}:
+            result = getattr(runtime, args.command)()
         else:
             with runtime.exclusive():
                 result = runtime.start(args.timeout) if args.command == "start" else getattr(runtime, args.command)()

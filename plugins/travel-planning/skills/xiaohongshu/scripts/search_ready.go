@@ -14,10 +14,18 @@ import (
 
 const searchReadyJS = `(keyword, capture) => {
 	const visible = el => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
-	if ([...document.querySelectorAll('[class*="captcha"], #captcha, .verify-modal')].some(visible))
-		return JSON.stringify({status: 'verification_required'});
-	const alerts = [...document.querySelectorAll('[role="alert"], .error-page, .security-page')];
-	if (alerts.some(el => visible(el) && /访问频繁|操作频繁|请求频繁|限制访问|安全验证|设备验证|too many requests/i.test(el.textContent)))
+	const alerts = [...document.querySelectorAll('[role="alert"], .error-page, .security-page, .verify-modal')].filter(visible);
+	for (const [status, pattern] of [
+		['access_frequency', /(?:访问|操作|请求)(?:过于)?频繁|too many requests/i],
+		['access_restricted', /限制访问|访问受限|异常访问/],
+		['device_verification', /设备验证/],
+		['security_verification', /安全验证/],
+	]) {
+		if (alerts.some(el => pattern.test(el.textContent))) return JSON.stringify({status});
+	}
+	if ([...document.querySelectorAll('[class*="captcha"], #captcha')].some(visible))
+		return JSON.stringify({status: 'captcha_visible'});
+	if ([...document.querySelectorAll('.verify-modal')].some(visible))
 		return JSON.stringify({status: 'verification_required'});
 	if ([...document.querySelectorAll('.login-container, .login-modal')].some(visible))
 		return JSON.stringify({status: 'login_required'});
@@ -74,8 +82,8 @@ func readSearchPage(page *rod.Page, keyword string, capture bool) (searchState, 
 	switch state.Status {
 	case "login_required":
 		return state, fmt.Errorf("login_required: 小红书登录失效，请重新登录")
-	case "verification_required":
-		return state, fmt.Errorf("verification_required: 小红书需要验证码或设备验证")
+	case "verification_required", "captcha_visible", "access_frequency", "access_restricted", "device_verification", "security_verification":
+		return state, fmt.Errorf("verification_required: %s", state.Status)
 	}
 	return state, nil
 }

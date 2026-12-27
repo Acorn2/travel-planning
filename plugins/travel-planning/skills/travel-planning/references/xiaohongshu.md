@@ -10,7 +10,7 @@
 |---|---|
 | runtime_unavailable | 核对插件服务状态，不要求再次扫码 |
 | login_required | 停服务，用户在登录窗口扫码，再启动 |
-| restriction_unknown | 平台验证或访问限制，暂停后由本人核对平台提示 |
+| restriction_unknown | 平台验证或访问限制，暂停并在 `recovery.signal` / `setup.py diagnostics` 中标注具体信号，由本人核对平台提示 |
 | mcp_rate_limited / mcp_access_denied / mcp_auth_failed | 本次停止，核对 MCP 服务限制或接入配置 |
 | invalid_response / request_timeout | 格式异常或请求超时，不能算作空结果。请求超时立即停止 |
 
@@ -61,7 +61,7 @@ python3 "$S/research_sources.py" xhs-save-review --workspace "$WS" --input decis
 
 采样标准档每城至少 8 篇独立笔记，吃、玩各至少 4 篇；深度档 15 篇，各至少 5 篇。旧采样 v1 工作区缺档位时沿用深度配额。optional 且未引用小红书时允许其他来源完成研究；required 或最终引用原帖、评论、餐厅口碑时逐城核验配额。不可用后放弃采用须写明 `xiaohongshu_fallback_reason`。
 
-详情默认读取最多 25 条一级评论，按热度排序，回复阈值 30，快速滚动。用 `--comment-limit` 和 `--reply-limit` 调整。搜索和详情单次请求默认 110 秒，可用 `--timeout` 调整，任务总时限 900 秒。只汇报实际取得数量。v3 每批 1～8 篇，默认 4。普通详情失败连续两篇后停止，登录失效、平台限制、MCP 拒绝或限流、网络请求超时立即停止。未取得的笔记不计入配额。
+详情默认读取最多 25 条一级评论，按热度排序，回复阈值 30，滚动速度默认 `normal`（可选 `fast`）。用 `--comment-limit`、`--reply-limit` 和 `--scroll-speed` 调整。连续联网搜索默认间隔至少 4 秒、连续详情读取至少 3 秒，登录校验 5 分钟内自动复用（缓存命中不等待）。搜索和详情单次请求默认 110 秒，可用 `--timeout` 调整，任务总时限 900 秒。只汇报实际取得数量。v3 每批 1～8 篇，默认 4。普通详情失败连续两篇后停止，登录失效、平台限制、MCP 拒绝或限流、网络请求超时立即停止。未取得的笔记不计入配额。
 
 ## 阅读回执与结论
 

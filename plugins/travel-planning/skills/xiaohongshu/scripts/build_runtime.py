@@ -35,7 +35,9 @@ def load_lock() -> dict:
                 or not re.fullmatch(r"[a-z0-9-]+", repair["version"])
                 or not re.fullmatch(r"go[0-9.]+", repair["go_version"])
                 or repair["patch"] != "references/search-wait.patch"
-                or repair["source_overlay"] != "scripts/search_ready.go"):
+                or repair["source_overlay"] != "scripts/search_ready.go"
+                or repair["readonly_patch"] != "references/readonly.patch"
+                or repair["readonly_overlay"] != "scripts/readonly_routes.go"):
             raise ValueError
         for platform_key, asset_suffix in (("darwin-arm64", "darwin-arm64"), ("linux-x86_64", "linux-amd64")):
             toolchain = repair["toolchains"][platform_key]
@@ -56,7 +58,9 @@ def load_lock() -> dict:
 
 def repair_fingerprint() -> str:
     digest = hashlib.sha256(LOCK.read_bytes())
-    for name in ("references/search-wait.patch", "scripts/search_ready.go", "scripts/search_ready_test.go"):
+    for name in ("references/search-wait.patch", "references/readonly.patch",
+                 "scripts/search_ready.go", "scripts/search_ready_test.go",
+                 "scripts/readonly_routes.go", "scripts/readonly_routes_test.go"):
         digest.update((SKILL_ROOT / name).read_bytes())
     return digest.hexdigest()
 
@@ -120,8 +124,12 @@ def build(binary: Path, data_root: Path) -> None:
         source = work / "source" / f"xiaohongshu-mcp-{lock['commit']}"
         subprocess.run(["patch", "--batch", "-p1", "-i", str(SKILL_ROOT / "references/search-wait.patch")],
                        cwd=source, check=True)
+        subprocess.run(["patch", "--batch", "-p1", "-i", str(SKILL_ROOT / "references/readonly.patch")],
+                       cwd=source, check=True)
         for name in ("search_ready.go", "search_ready_test.go"):
             shutil.copyfile(Path(__file__).with_name(name), source / "xiaohongshu" / name)
+        shutil.copyfile(Path(__file__).with_name("readonly_routes.go"), source / "routes.go")
+        shutil.copyfile(Path(__file__).with_name("readonly_routes_test.go"), source / "routes_test.go")
         go_root = work / "toolchain/go"
         go = go_root / "bin/go"
         temporary_root = work / "tmp"
@@ -135,6 +143,8 @@ def build(binary: Path, data_root: Path) -> None:
         # A fully qualified Go executable prevents changing the user's PATH or Go install.
         subprocess.run([str(go), "test", "-mod=readonly", "./xiaohongshu", "-run",
                         "TestSearchReadiness", "-count=1"], cwd=source, env=environment, check=True)
+        subprocess.run([str(go), "test", "-mod=readonly", ".", "-run",
+                        "TestTravelReadOnlyRoutes", "-count=1"], cwd=source, env=environment, check=True)
         temporary = work / "server"
         subprocess.run([str(go), "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
                         "-ldflags=-s -w", "-o", str(temporary), "."],

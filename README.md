@@ -200,13 +200,13 @@ python3 plugins/travel-planning/skills/xiaohongshu/scripts/setup.py start
 python3 plugins/travel-planning/skills/xiaohongshu/scripts/setup.py status
 ```
 
-扫码与账号确认由你本人完成。二进制、Cookie 和运行状态保存在 `~/.local/share/travel-planning/xiaohongshu-mcp/`。旅行服务使用 `127.0.0.1:18061`，与其他项目的原版默认端口隔离；安装器校验源码和工具链 SHA256，应用 `search-ready-v4` 补丁后本地构建，不安装全局 Go。
+扫码与账号确认由你本人完成。二进制、Cookie 和运行状态保存在 `~/.local/share/travel-planning/xiaohongshu-mcp/`。旅行服务固定监听 `127.0.0.1:18061`，与其他项目的原版默认端口隔离；安装器校验源码和工具链 SHA256，应用 `search-ready-v5`（含细粒度风控诊断与只读鉴权路由）补丁后本地构建，不安装全局 Go。服务每次启动自动生成本地随机 Bearer 鉴权密钥、移除通配 CORS 和全部发布/互动/删 Cookie 写接口，仅开放 3 个只读工具，`.mcp.json` 通过本地只读 stdio 桥接自动鉴权转发。
 
 从更早的补丁版本升级时，先用 `setup.py stop` 停止已核对身份的旧服务，再执行 `install`、`start` 和 `status`。原登录目录保留。服务在线、登录成功与搜索可用分别判断。只有本次实际搜索返回有效列表或明确空结果，才有本次搜索可用的证据。不会为了预检多发一条搜索。
 
-只有登录工具会打开扫码窗口。采集服务在后台运行，每批实际搜索或详情读取前自动检查登录，同一批次共用一个 MCP 会话。请勿同时用其他工具操作同一账号。
+只有登录工具会打开扫码窗口。采集服务在后台运行，登录校验默认复用 5 分钟（遇暂停或超时自动失效重查），连续联网搜索默认间隔至少 4 秒、详情读取至少 3 秒且评论滚动默认使用 `normal`，同一批次共用一个 MCP 会话。**请勿用同一小红书账号在本机多个基于 `xiaohongshu-mcp` 的工具目录分别扫码登录或并发检索**（多指纹与交叉会话极易互相顶号触发风控）；若本机装有其他同类工具，请错开使用并停止闲置服务，或按需通过 `TRAVEL_XHS_ACCOUNT_HOME` 挂载共享串行锁与暂停目录。
 
-登录失效或平台要求验证、限制访问时，插件会暂停。请先核对平台提示。只有确认登录失效才需要停服务、扫码、重启。本人确认已处理后，运行 `python3 plugins/travel-planning/skills/travel-planning/scripts/research_sources.py xhs-login-status --resume-account`。复查通过后，用原 `xhs-batch` 命令加 `--resume` 继续。普通刷新不能解除暂停。若 MCP 端点限流，当前任务会停止，请等待服务恢复。
+登录失效或平台要求验证、限制访问时，插件会记录细粒度信号（如 `access_frequency`、`captcha_visible`、`device_verification`、`security_verification`、`access_restricted`）并立即暂停，可用 `python3 plugins/travel-planning/skills/xiaohongshu/scripts/setup.py diagnostics` 只读查看。请先核对平台提示。只有确认登录失效才需要停服务、扫码、重启。本人确认已处理后，运行 `python3 plugins/travel-planning/skills/travel-planning/scripts/research_sources.py xhs-login-status --resume-account`。复查通过后，用原 `xhs-batch` 命令加 `--resume` 继续。普通刷新不能解除暂停。若 MCP 端点限流，当前任务会停止，请等待服务恢复。
 
 后续用 `setup.py start / stop / status` 管理服务。若 `stop` 提示旧 PID 或进程身份不匹配，先通过系统进程工具核对旧服务，确认停止后再启动，不直接按旧 PID 强制结束进程。
 

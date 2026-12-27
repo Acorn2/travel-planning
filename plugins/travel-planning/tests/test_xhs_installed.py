@@ -82,11 +82,29 @@ class InstalledXhsTest(unittest.TestCase):
             (workspace / "selected-route.json").write_text(json.dumps({"id": "chosen", "cities": ["宜昌"]}))
             (workspace / "brief.json").write_text(json.dumps({"destination": "宜昌", "preferences": ["自驾"]}))
             env = {"HOME": tmp, "PATH": os.defpath, "XHS_MCP_URL": f"http://127.0.0.1:{server.server_port}/mcp",
-                   "TRAVEL_XHS_MCP_HOME": str(root / "account"), "NO_PROXY": "127.0.0.1"}
+                   "TRAVEL_XHS_MCP_HOME": str(root / "account"), "NO_PROXY": "127.0.0.1",
+                   "XHS_SEARCH_MIN_INTERVAL": "0", "XHS_DETAIL_MIN_INTERVAL": "0"}
             for filename in ("scripts/setup.py", "scripts/build_runtime.py", "scripts/search_ready.go",
-                             "scripts/search_ready_test.go", "references/search-wait.patch", "references/upstream.lock.json",
+                             "scripts/search_ready_test.go", "scripts/readonly_routes.go",
+                             "scripts/readonly_routes_test.go", "references/search-wait.patch",
+                             "references/readonly.patch", "references/upstream.lock.json",
                              "references/NOTICE.md", "references/LICENSE.upstream"):
                 self.assertTrue((skills / "xiaohongshu" / filename).is_file(), filename)
+            proxy_script = root / "bundle/plugins/travel-planning/scripts/providers/xiaohongshu_mcp.py"
+            self.assertTrue(proxy_script.is_file())
+            proxy_input = "\n".join(json.dumps(m) for m in (
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "publish_content", "arguments": {}}},
+            )) + "\n"
+            proxy_res = subprocess.run([sys.executable, "-I", "-B", proxy_script], input=proxy_input,
+                                       cwd=root, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(proxy_res.returncode, 0, proxy_res.stderr)
+            proxy_out = [json.loads(line) for line in proxy_res.stdout.splitlines()]
+            self.assertEqual([t["name"] for t in proxy_out[1]["result"]["tools"]],
+                             ["check_login_status", "search_feeds", "get_feed_detail"])
+            self.assertEqual(proxy_out[2]["error"]["code"], -32601)
             self.assertFalse((skills / "xiaohongshu/scripts/travel_session.go").exists())
             bootstrap = subprocess.run([sys.executable, "-I", "-B", skills / "xiaohongshu/scripts/setup.py", "--help"],
                                        cwd=root, env=env, capture_output=True, text=True, timeout=10)
@@ -121,11 +139,11 @@ class InstalledXhsTest(unittest.TestCase):
                 self.assertIn("能充电吗", json.dumps(packet, ensure_ascii=False))
                 self.assertEqual(calls.count("search_feeds"), 5)
                 self.assertEqual(calls.count("get_feed_detail"), 1)
-                self.assertEqual(calls.count("check_login_status"), 2)
+                self.assertEqual(calls.count("check_login_status"), 1)
                 self.assertEqual(len(handshakes), 2)
-                self.assertEqual(sessions[-3:], [("fixture-2", "2025-03-26")] * 3)
+                self.assertEqual(sessions[-2:], [("fixture-2", "2025-03-26")] * 2)
                 self.assertEqual(details, [{"feed_id": "n3", "load_all_comments": True, "limit": 25,
-                                            "click_more_replies": True, "reply_limit": 30, "scroll_speed": "fast"}])
+                                            "click_more_replies": True, "reply_limit": 30, "scroll_speed": "normal"}])
                 self.assertEqual(run("xhs-login-status")["status"], "authenticated")
                 self.assertEqual(sessions[-3:], [("fixture-3", "2025-03-26")] * 3)
                 for item in workspace.rglob("*.json"):

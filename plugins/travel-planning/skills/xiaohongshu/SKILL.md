@@ -1,11 +1,11 @@
 ---
 name: xiaohongshu
-description: 通过固定版本的小红书 MCP 搜索、读取笔记正文和评论，并按需看图提取图片笔记中的旅行信息。也支持登录及用户明确要求的发布互动；旅行研究默认只读。
+description: 通过固定版本的只读小红书 MCP 搜索、读取笔记正文和评论，并按需看图提取图片笔记中的旅行信息；受管服务强制本机随机鉴权且不暴露写接口。
 ---
 
 # 小红书 MCP
 
-本 Skill 路由已注册的 `xiaohongshu-mcp` Streamable HTTP 工具。上游是非官方自动化项目，固定为 `v2.5.0`，叠加本项目 `search-ready-v4` 搜索等待补丁；它自带独立浏览器，不读取或控制用户的 Chrome。旅行专用端点为 `http://127.0.0.1:18061/mcp`，避免误连其他项目的原版服务。
+本 Skill 路由已注册的 `xiaohongshu-mcp` 本地只读 stdio 桥接与受管 Streamable HTTP 服务。上游是非官方自动化项目，固定为 `v2.5.0`，叠加本项目 `search-ready-v5` 搜索等待、细粒度风控诊断与只读鉴权路由补丁；它自带独立浏览器，不读取或控制用户的 Chrome。旅行受管服务固定监听 `http://127.0.0.1:18061/mcp`，每次启动自动生成本地 Bearer 鉴权密钥、移除通配 CORS 与 `/api/v1` 写接口，仅暴露 `check_login_status`、`search_feeds`、`get_feed_detail` 三个只读工具，避免误连其他项目的原版服务或被网页跨站调用。
 
 ## 首次使用
 
@@ -51,7 +51,7 @@ python3 skills/xiaohongshu/scripts/setup.py start
 
 同一账号目录按批次串行。服务握手、登录与搜索分别判断。先看 `search_availability` 和 `recovery`。仅 `available` 代表本次有成功搜索，`cached` 只代表历史记录。不要额外试搜。登录失效、平台验证或访问限制会暂停请求，普通刷新无法解除。由本人处理并明确确认后，使用 `xhs-login-status --resume-account` 复查，再用原参数加 `--resume` 续跑批次。暂停期间不改用直连工具。
 
-采集服务在后台运行。平台要求验证与访问限制统一按 `restriction_unknown` 暂停，请本人核对提示。仅明确登录失效时按扫码流程处理。MCP 端点拒绝或限流会终止当前任务，不据此推断账号失效。
+采集服务在后台运行，默认连续联网搜索间隔至少 4 秒、连续详情读取间隔至少 3 秒，登录校验 5 分钟内跨命令复用（遇异常或暂停立即失效）。请勿用同一小红书账号在本机多个基于 `xiaohongshu-mcp` 的项目目录分别扫码登录或并发检索；如需与本机其他工具共享账号串行锁与暂停状态，可显式设置 `TRAVEL_XHS_ACCOUNT_HOME`。平台要求验证与访问限制统一按 `restriction_unknown` 暂停，并在暂停记录与 `recovery.signal` 中保留细粒度信号（如 `access_frequency`、`captcha_visible`、`device_verification`、`security_verification`、`access_restricted`），可通过 `setup.py diagnostics` 只读查看。请本人核对提示。仅明确登录失效时按扫码流程处理。MCP 端点拒绝或限流会终止当前任务，不据此推断账号失效。
 
 每次包装查询总共最多两次搜索，不能在包装失败后由 Agent 再叠加同词重试。验证码、设备验证、风控、访问频繁、限流或登录失效立即停止；传输连接失败、响应格式异常及真实空结果不盲目重试。Cookie 失效由本人按登录流程扫码，不自动清空 Cookie、启动重复服务或绕过验证。`search_attempts` 保存实际尝试的时间、条件、耗时、失败分类和恢复动作，不保存原始异常或凭证。研究计划中的游玩或餐饮主题仍缺证据时，按实际缺口补查；不要因为一次预研失败或读到一两篇综合攻略就结束整座城市的研究。
 

@@ -230,9 +230,9 @@ def build_parser(handlers) -> argparse.ArgumentParser:
     )
     command.add_argument(
         "--scroll-speed",
-        choices=["fast"],
-        default="fast",
-        help="扩展评论模式下的滚动速度",
+        choices=["normal", "fast"],
+        default="normal",
+        help="扩展评论模式下的滚动速度，默认 normal",
     )
     command.add_argument("--capture-purpose", choices=["research", "diagnostic"], default="research")
     command.add_argument("--diagnostic-reason", help="诊断抓取的具体原因；不计入正式研究")

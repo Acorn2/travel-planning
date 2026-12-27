@@ -55,8 +55,10 @@ class PackagePluginTest(unittest.TestCase):
 
     def test_tracked_private_files_are_excluded_even_without_ignore_rules(self) -> None:
         forbidden = [".env", ".env.production", "config/sources.local.env", "state/cookies.json",
-                     "config/private.key", "state/service.json", "state/.xhs_tokens.json",
-                     "state/.xhs-images/id.json", "state/research-pause.json", "state/search-tokens.json", ".travel-research/trip/manifest.json", ".DS_Store", ".idea/workspace.xml"]
+                     "config/private.key", "state/service.json", "state/service-auth.json", "state/.xhs_tokens.json",
+                     "state/.xhs-images/id.json", "state/research-pause.json", "state/search-tokens.json",
+                     "state/login-verified.json", "state/last-search.json", "state/last-detail.json",
+                     ".travel-research/trip/manifest.json", ".DS_Store", ".idea/workspace.xml"]
         paths = [self.write(str(self.plugin / name)) for name in forbidden]
         template = self.write(str(self.plugin / "config/sources.example.env"))
         candidates = [path.relative_to(self.root) for path in [*paths, template]]

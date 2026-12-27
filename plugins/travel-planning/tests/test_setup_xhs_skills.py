@@ -49,7 +49,7 @@ class SetupXhsMcpTest(unittest.TestCase):
             self.assertTrue(self.runtime.record.exists())
 
     def test_upgrade_recognizes_old_service_only_for_explicit_stop(self):
-        old = dict(self.identity, command=self.identity["command"].replace("search-ready-v4", "search-ready-v3"))
+        old = dict(self.identity, command=self.identity["command"].replace("search-ready-v5", "search-ready-v4"))
         self.runtime.record.write_text(json.dumps(old))
         with patch.object(setup, "process_identity", return_value=old):
             record = self.runtime.read_record()
@@ -62,6 +62,7 @@ class SetupXhsMcpTest(unittest.TestCase):
             self.assertEqual(self.runtime.stop()["status"], "stopped")
             kill.assert_called_once_with(12345, signal.SIGTERM)
             self.assertFalse(self.runtime.record.exists())
+            self.assertFalse(self.runtime.auth.exists())
 
     def test_identity_change_before_signal_is_not_stopped(self):
         with patch.object(setup, "process_alive", return_value=True), patch.object(os, "kill") as kill, \
@@ -80,8 +81,13 @@ class SetupXhsMcpTest(unittest.TestCase):
             sockets.socket.return_value.__enter__.return_value.bind.assert_called_once_with(("127.0.0.1", 18061))
             self.assertEqual(launch.call_args.args[0][1:], ["-headless=true", "-port=127.0.0.1:18061"])
             self.assertEqual(launch.call_args.kwargs["stdout"], setup.subprocess.DEVNULL)
+            auth = json.loads(self.runtime.auth.read_text())
+            self.assertEqual(auth["endpoint"], "http://127.0.0.1:18061/mcp")
+            self.assertEqual(len(auth["key"]), 64)
+            self.assertEqual(launch.call_args.kwargs["env"]["AUTH_TOKEN"], auth["key"])
+            self.assertNotIn(auth["key"], " ".join(launch.call_args.args[0]))
             self.assertEqual(self.runtime.read_record(), dict(self.identity, port=18061))
-            for file in (self.runtime.record, self.runtime.log):
+            for file in (self.runtime.record, self.runtime.auth, self.runtime.log):
                 self.assertEqual(file.stat().st_mode & 0o777, 0o600)
 
     def test_real_process_identity_can_be_read_without_signaling(self):
@@ -93,7 +99,18 @@ class SetupXhsMcpTest(unittest.TestCase):
             status = self.runtime.status()
             self.assertEqual(status["status"], "ready")
             self.assertEqual(status["service"]["endpoint"], "http://127.0.0.1:18061/mcp")
-            self.assertTrue(status["runtime_version"].endswith("search-ready-v4"))
+            self.assertTrue(status["runtime_version"].endswith("search-ready-v5"))
+
+    def test_diagnostics_reads_pause_signal_without_network(self):
+        self.assertEqual(self.runtime.diagnostics()["status"], "no_pause")
+        pause = self.runtime.state / "research-pause.json"
+        setup.write_json(pause, {"status": "risk_control", "signal": "access_frequency",
+                                 "operation": "search_feeds", "at": "2026-12-26T12:00:00+00:00"})
+        report = self.runtime.diagnostics()
+        self.assertEqual(report["status"], "paused")
+        self.assertEqual(report["failure_kind"], "restriction_unknown")
+        self.assertEqual(report["signal"], "access_frequency")
+        self.assertEqual(report["operation"], "search_feeds")
 
     def test_login_tool_must_match_locked_digest(self):
         binary = self.runtime.binary("login")

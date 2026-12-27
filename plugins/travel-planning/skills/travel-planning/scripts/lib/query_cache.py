@@ -144,7 +144,7 @@ def command_parameters(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "command", None) == "xhs-detail":
         return {key: getattr(args, key, default) for key, default in {
             "note_id": None, "all_comments": True, "include_replies": True, "comment_limit": 25,
-            "reply_limit": 30, "scroll_speed": "fast", "capture_purpose": "research", "diagnostic_reason": None,
+            "reply_limit": 30, "scroll_speed": "normal", "capture_purpose": "research", "diagnostic_reason": None,
         }.items()}
     excluded = {"handler", "command", "workspace", "task_id", "phase", "refresh", "timeout", "consent_external_data"}
     return {key: value for key, value in vars(args).items() if key not in excluded and not key.startswith("_")}

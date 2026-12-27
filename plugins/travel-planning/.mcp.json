@@ -40,8 +40,16 @@
       ]
     },
     "xiaohongshu-mcp": {
-      "type": "http",
-      "url": "http://127.0.0.1:18061/mcp"
+      "command": "python3",
+      "args": [
+        "./scripts/providers/xiaohongshu_mcp.py"
+      ],
+      "cwd": ".",
+      "env_vars": [
+        "TRAVEL_XHS_MCP_HOME",
+        "TRAVEL_XHS_ACCOUNT_HOME",
+        "XHS_MCP_URL"
+      ]
     }
   }
 }

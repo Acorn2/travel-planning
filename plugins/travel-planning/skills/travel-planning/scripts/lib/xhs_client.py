@@ -18,8 +18,29 @@ from xhs_images import prepare_images
 
 from . import xhs_availability as availability
 from .xhs_core import operations
+from .xhs_core.account import (
+    clear_login_verified, login_cache_valid, record_interval, record_login_verified, wait_interval,
+)
 from .xhs_core.storage import collect_secrets, read_private_json, redact, token_scope, valid_id, write_json
-from .xhs_core.xhs_client import DEFAULT_FILTERS, MCP_STOP_STATES, STOP_STATES, MCPClient, XhsError, failure_kind
+from .xhs_core.xhs_client import (
+    DEFAULT_FILTERS, MCP_STOP_STATES, STOP_STATES, MCPClient, XhsError, failure,
+)
+
+SEARCH_MIN_INTERVAL_SECONDS = 4.0
+DETAIL_MIN_INTERVAL_SECONDS = 3.0
+
+
+def _pacing_seconds(env_name: str, default: float) -> float:
+    raw = os.environ.get(env_name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+        if not 0 <= value <= 60:
+            raise ValueError
+        return value
+    except ValueError:
+        raise SourceError(f"{env_name} 需要为 0 到 60 之间的数字") from None
 from .query_cache import command_parameters, health_key
 from .source_common import SourceError, XHS_DATA_ROOT, XHS_TOKEN_CACHE, checked_at, xhs_mcp_url
 from .xhs_content import (
@@ -74,11 +95,16 @@ def xhs_login_status(args: argparse.Namespace, *, xhs_mcp_call) -> dict[str, Any
             MCPClient.require_login(client)
         except XhsError as exc:
             active.fail(exc)
+            clear_login_verified(XHS_DATA_ROOT)
             if exc.status != "auth_required" or resume:
-                raise availability.error_for(exc.status, "login") from None
+                raise availability.error_for(
+                    exc.status, "login", signal=exc.signal, operation=exc.operation,
+                    paused_at=exc.at, shared_pause=exc.external,
+                ) from None
             logged_in = False
         else:
             active.authenticated = logged_in = True
+            record_login_verified(XHS_DATA_ROOT, xhs_mcp_url())
     status = "authenticated" if logged_in else "login_required"
     return {
         "status": status, "search_availability": "unconfirmed" if logged_in else "blocked",
@@ -104,7 +130,7 @@ class ResearchClient:
         try:
             self.login(query_args=self.args, refresh=True)
         except AdapterError as error:
-            raise XhsError(failure_kind(str(error), error.failure_kind)) from None
+            raise failure(str(error), error.failure_kind, operation="check_login_status") from None
 
     def call(self, tool, arguments):
         started = time.monotonic()
@@ -113,7 +139,11 @@ class ResearchClient:
         except AdapterError as error:
             if getattr(error, "recovery", {}).get("blocked_locally"):
                 raise
-            raise XhsError(failure_kind(str(error), error.failure_kind)) from None
+            sig = (getattr(error, "recovery", None) or {}).get("signal")
+            err = failure(str(error), error.failure_kind, operation=tool)
+            if sig and err.signal == err.status:
+                err.signal = sig
+            raise err from None
         finally:
             self.timings.append({"checked_at": checked_at(), "elapsed_ms": round((time.monotonic() - started) * 1000)})
 
@@ -152,13 +182,18 @@ def xhs_search(args: argparse.Namespace, *, cache_xhs_mcp_tokens, require_xhs_lo
     try:
         rows, tokens = operations.search_query(client, query, getattr(args, "filter_mode", "lenient"), secrets)
     except XhsError as exc:
-        error = availability.error_for(exc.status, "search")
+        error = availability.error_for(
+            exc.status, "search", signal=exc.signal, operation=exc.operation or "search_feeds",
+            paused_at=exc.at, shared_pause=exc.external,
+        )
         if exc.status == "invalid_response":
             error = SourceError("小红书搜索列表或笔记卡格式无效")
             error.failure_kind = exc.status
         attempts = attempts_for(exc.attempts or query.get("attempts", []), client.timings)
         if attempts and attempts[-1]["status"] == "success":
             attempts[-1].update(status="failed", failure_kind=exc.status)
+        if attempts and exc.signal and exc.signal != exc.status:
+            attempts[-1]["signal"] = exc.signal
         error.search_attempts = attempts
         raise error from None
     attempts = attempts_for(query["attempts"], client.timings)
@@ -228,9 +263,10 @@ class DetailProgress:
 def xhs_detail(args: argparse.Namespace, *, cache_images, read_xhs_mcp_token_cache, require_xhs_login, xhs_mcp_call, xhs_mcp_token_cache_path) -> dict[str, Any]:
     if getattr(args, "capture_purpose", "research") == "diagnostic" and not str(getattr(args, "diagnostic_reason", "") or "").strip():
         raise SourceError("诊断抓取必须用 --diagnostic-reason 说明用途，不计入正式研究")
+    scroll_speed = getattr(args, "scroll_speed", "normal")
     if (not getattr(args, "all_comments", True) or not getattr(args, "include_replies", True)
-            or getattr(args, "scroll_speed", "fast") != "fast"):
-        raise SourceError("详情统一使用快速滚动并展开回复，可用 --comment-limit 和 --reply-limit 控制数量")
+            or scroll_speed not in {"normal", "fast"}):
+        raise SourceError("详情统一展开回复并使用 normal/fast 滚动，可用 --comment-limit 和 --reply-limit 控制数量")
     if not valid_id(args.note_id):
         raise SourceError("小红书笔记 ID 无效")
     cached = read_xhs_mcp_token_cache().get("notes", {}).get(args.note_id)
@@ -247,7 +283,7 @@ def xhs_detail(args: argparse.Namespace, *, cache_images, read_xhs_mcp_token_cac
     note_id = args.note_id
     progress = DetailProgress(availability.session_secrets())
     options = argparse.Namespace(max_comments=comment_limit, reply_threshold=reply_limit,
-                                 comment_sort="hot", min_comment_likes=0)
+                                 comment_sort="hot", min_comment_likes=0, scroll_speed=scroll_speed)
     client = ResearchClient(args, xhs_mcp_call, require_xhs_login)
     try:
         operations.fetch_details(options, [(0, note_id)], {note_id: cached["xsec_token"]}, progress, {}, client)
@@ -256,7 +292,10 @@ def xhs_detail(args: argparse.Namespace, *, cache_images, read_xhs_mcp_token_cac
     except XhsError as exc:
         if exc.status == "invalid_response":
             raise SourceError("详情缺少原帖身份、评论或回复结构无效，不能归档") from None
-        raise availability.error_for(exc.status, "detail") from None
+        raise availability.error_for(
+            exc.status, "detail", signal=exc.signal, operation=exc.operation or "get_feed_detail",
+            paused_at=exc.at, shared_pause=exc.external,
+        ) from None
     note = travel_note(progress.note["note"])
     description = note["description"]
     comments = progress.note["comments"]
@@ -290,7 +329,7 @@ def xhs_detail(args: argparse.Namespace, *, cache_images, read_xhs_mcp_token_cac
             "mode": "expanded",
             "include_replies": True,
             "reply_limit": reply_limit,
-            "scroll_speed": "fast",
+            "scroll_speed": scroll_speed,
             **counts, "coverage": counts["status"],
             "unknown_reply_threads": sum(c["reply_count"] is None for c in comments),
             "limitations": ["数量上限是加载目标，不保证取得全部评论；保留实际返回数量",
@@ -304,16 +343,25 @@ def xhs_detail(args: argparse.Namespace, *, cache_images, read_xhs_mcp_token_cac
 def xhs_mcp_call(tool: str, arguments: dict[str, Any], timeout: int = 110) -> Any:
     with availability.session() as active:
         active.acquire(XHS_DATA_ROOT)
-        if tool == "get_feed_detail":
-            if active.detail_started:
-                time.sleep(1)
+        pacing_kind = "search" if tool == "search_feeds" else "detail" if tool == "get_feed_detail" else None
+        if pacing_kind == "search":
+            wait_interval(XHS_DATA_ROOT, "search", _pacing_seconds("XHS_SEARCH_MIN_INTERVAL", SEARCH_MIN_INTERVAL_SECONDS))
+        elif pacing_kind == "detail":
+            wait_interval(XHS_DATA_ROOT, "detail", _pacing_seconds("XHS_DETAIL_MIN_INTERVAL", DETAIL_MIN_INTERVAL_SECONDS))
             active.detail_started = True
         try:
             return active.transport(timeout).call(tool, arguments)
         except XhsError as exc:
+            if not exc.operation or exc.operation == "account":
+                exc.operation = tool
+            if exc.status not in {"note_unavailable", "filter_unavailable", "filter_unconfirmed"}:
+                clear_login_verified(XHS_DATA_ROOT)
             if exc.status in STOP_STATES:
                 active.fail(exc)
             raise
+        finally:
+            if pacing_kind is not None:
+                record_interval(XHS_DATA_ROOT, pacing_kind)
 
 
 def xhs_mcp_token_cache_path() -> Path:
@@ -335,12 +383,21 @@ def require_xhs_login(timeout=110, query_args=None, *, refresh=False, run_query,
     with availability.session() as active:
         if active.authenticated and not refresh:
             return
+        if not refresh:
+            try:
+                paused = availability.pause_state(XHS_DATA_ROOT) is not None
+            except (OSError, ValueError):
+                paused = True
+            if not paused and login_cache_valid(XHS_DATA_ROOT, xhs_mcp_url()):
+                active.authenticated = True
+                return
         login_args = argparse.Namespace(timeout=getattr(query_args, "timeout", timeout),
             workspace=getattr(query_args, "workspace", None), phase=getattr(query_args, "phase", None) or "preflight",
             task_id=getattr(query_args, "task_id", None), refresh=True)
         session = run_query(login_args, "check-login-status", {}, lambda: xhs_login_status(login_args),
                             "xiaohongshu", reuse_key=health_key("xiaohongshu"))
         if session.get("status") != "authenticated":
+            clear_login_verified(XHS_DATA_ROOT)
             raise availability.error_for("auth_required", "login")
         active.authenticated = True
 
@@ -453,7 +510,7 @@ def xhs_sample(args: argparse.Namespace, *, run_query, xhs_detail) -> dict[str, 
             command="xhs-detail", workspace=args.workspace, task_id=getattr(args, "task_id", None),
             phase=getattr(args, "phase", None), refresh=getattr(args, "refresh", False),
             note_id=note_id, all_comments=True, include_replies=True,
-            comment_limit=25, reply_limit=30, scroll_speed="fast", timeout=getattr(args, "timeout", 110),
+            comment_limit=25, reply_limit=30, scroll_speed="normal", timeout=getattr(args, "timeout", 110),
         )
 
         def read_detail() -> dict[str, Any]:
